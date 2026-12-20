@@ -177,6 +177,31 @@ for n_ in ("ic_launcher.xml", "ic_launcher_round.xml"):
     wr(os.path.join(RES, "mipmap-anydpi-v26", n_), adaptive)
 print("OK logo / icons")
 
+
+# 6b) name everywhere: any "Telegram" / "تلگرام" text becomes Metagram / متاگرام (also in downloaded language packs)
+replace_once(os.path.join(SRC, "messenger/LocaleController.java"),
+    "private String getStringV2(String key, @StringRes int stringRes, String fallback) {",
+    "private String getStringV2(String key, @StringRes int stringRes, String fallback) {\n"
+    "        return MetagramShim.brand(getStringV2Raw(key, stringRes, fallback));\n"
+    "    }\n\n"
+    "    @Nullable\n"
+    "    private String getStringV2Raw(String key, @StringRes int stringRes, String fallback) {",
+    "LocaleController brand wrapper")
+
+# 6c) wordmark in the title of the chats screen + our drawables
+replace_once(os.path.join(SRC, "ui/DialogsActivity.java"),
+    "logoDrawable = context.getResources().getDrawable(R.drawable.telegram_logo_2).mutate();\n"
+    "                logoDrawable.setBounds(0, dp(2), logoDrawable.getIntrinsicWidth(), dp(2) + logoDrawable.getIntrinsicHeight());",
+    "logoDrawable = context.getResources().getDrawable(R.drawable.metagram_title).mutate();\n"
+    "                logoDrawable.setBounds(0, dp(3), dp(130), dp(3) + dp(22));",
+    "chats screen title wordmark")
+for d in glob.glob(os.path.join(here, "res/drawable-nodpi")):
+    dest = os.path.join(RES, "drawable-nodpi")
+    os.makedirs(dest, exist_ok=True)
+    for f in os.listdir(d):
+        shutil.copy(os.path.join(d, f), os.path.join(dest, f))
+print("OK wordmark drawables")
+
 # 7) smaller + faster build: phones only (arm)
 ab = os.path.join(tg, "TMessagesProj_App/build.gradle")
 s = rd(ab)

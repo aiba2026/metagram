@@ -52,6 +52,21 @@ public class MetagramShim {
         prefs().edit().clear().apply();
     }
 
+    /** Shows our name wherever the app (or a downloaded language pack) says Telegram. Links are left alone. */
+    public static String brand(String s) {
+        if (s == null) {
+            return null;
+        }
+        if (s.indexOf("Telegram") < 0 && s.indexOf("\u062A\u0644\u06AF\u0631\u0627\u0645") < 0) {
+            return s;
+        }
+        if (s.contains("://") || s.contains("t.me") || s.contains("telegram.org") || s.contains("telegram.me")
+                || s.contains("@telegram") || s.contains("@Telegram")) {
+            return s;
+        }
+        return s.replace("Telegram", "Metagram").replace("\u062A\u0644\u06AF\u0631\u0627\u0645", "\u0645\u062A\u0627\u06AF\u0631\u0627\u0645");
+    }
+
     public static String phoneText(TLRPC.User u) {
         return u != null && u.username != null ? "@" + u.username : "";
     }
@@ -337,10 +352,14 @@ public class MetagramShim {
     }
 
     public static TLRPC.User mkUser(long id, String username, boolean self) {
+        return mkUser(id, username, username, self);
+    }
+
+    public static TLRPC.User mkUser(long id, String username, String name, boolean self) {
         TLRPC.TL_user u = new TLRPC.TL_user();
         u.id = id;
         u.access_hash = id;
-        u.first_name = id == SYSTEM_USER_ID ? MetagramConfig.APP_NAME : username;
+        u.first_name = id == SYSTEM_USER_ID ? MetagramConfig.APP_NAME : (name != null && name.length() > 0 ? name : username);
         u.username = id == SYSTEM_USER_ID ? null : username;
         u.self = self;
         u.photo = new TLRPC.TL_userProfilePhotoEmpty();
@@ -357,6 +376,10 @@ public class MetagramShim {
         c.participants_count = count;
         c.date = 1700000000;
         c.version = 1;
+        // Without default_banned_rights Telegram treats the group as "restricted" and blocks sending.
+        // An all-false rights object means nothing is banned. Flag bit 18 keeps it when saved to the local DB.
+        c.default_banned_rights = new TLRPC.TL_chatBannedRights();
+        c.flags |= 262144;
         return c;
     }
 
@@ -386,7 +409,7 @@ public class MetagramShim {
                 JSONObject u = us.optJSONObject(i);
                 if (u != null) {
                     long id = u.optLong("id");
-                    users.add(mkUser(id, u.optString("username"), id == me));
+                    users.add(mkUser(id, u.optString("username"), u.optString("name"), id == me));
                 }
             }
         }
