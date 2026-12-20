@@ -1,0 +1,15 @@
+name = "metagram-server"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "Hub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Hub"]
+
+[vars]
+GROUP_TITLE = "گروه عمومی متاگرام"
+MAX_USERS = "50"
