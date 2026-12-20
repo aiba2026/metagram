@@ -22,6 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Free disk space (Telegram 13 has many native submodules)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+
       - name: Resolve server URL
         id: cfg
         run: |
@@ -45,7 +50,9 @@ jobs:
       - name: Get Telegram for Android source (GPLv2+) and apply Metagram patch
         run: |
           mkdir tg && cd tg && git init -q && git remote add origin https://github.com/DrKLO/Telegram.git
-          git fetch -q --depth 1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7 && git checkout -q FETCH_HEAD && cd ..
+          git fetch -q --depth 1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7 && git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth=1 --jobs 4
+          cd ..
           python3 app/apply_patch.py tg "${{ steps.cfg.outputs.url }}" "${{ github.event.inputs.package || 'com.aliajafari.metagram' }}"
 
       - name: Build APK
