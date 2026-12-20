@@ -52,8 +52,16 @@ jobs:
       - name: Build APK
         working-directory: tg
         run: |
-          set -o pipefail
-          gradle :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace 2>&1 | tee ../build.log
+          # Maven Central sometimes answers 429 (too many requests): retry up to 3 times
+          for i in 1 2 3; do
+            if gradle :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace > ../build.log 2>&1; then
+              tail -5 ../build.log; exit 0
+            fi
+            echo "Attempt $i failed"; tail -40 ../build.log
+            if ! grep -q "429\|Could not resolve\|Could not GET" ../build.log; then exit 1; fi
+            sleep 60
+          done
+          exit 1
 
       - name: Collect APK
         run: |
