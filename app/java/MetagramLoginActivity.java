@@ -230,7 +230,9 @@ public class MetagramLoginActivity extends BaseFragment {
         MetagramShim.resumePolling(acc);
         Bundle args = new Bundle();
         args.putBoolean("afterSignup", false);
-        presentFragment(new DialogsActivity(args), true);
+        MainTabsActivity tabs = new MainTabsActivity();
+        tabs.prepareDialogsActivity(args);
+        presentFragment(tabs, true);
         NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.mainUserInfoChanged);
     }
 }

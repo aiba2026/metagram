@@ -65,6 +65,12 @@ if not span:
 s = s[:span[0]] + "public void checkConnection() {\n        org.telegram.messenger.MetagramShim.resumePolling(currentAccount);\n    }" + s[span[1]:]
 print("OK checkConnection")
 
+span = method_span(s, "public static void onLogout(final int currentAccount)")
+if not span:
+    sys.exit("PATCH FAILED: onLogout")
+s = s[:span[0]] + "public static void onLogout(final int currentAccount) {\n        // Metagram: the native layer has no Telegram session; never log out because of it\n    }" + s[span[1]:]
+print("OK onLogout neutralised")
+
 span = method_span(s, "public int getConnectionState()")
 if not span:
     sys.exit("PATCH FAILED: getConnectionState")
