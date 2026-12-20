@@ -1,0 +1,81 @@
+name: Build Metagram APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "Server address (https://...workers.dev). Empty = repository variable METAGRAM_SERVER_URL"
+        required: false
+        default: ""
+      package:
+        description: "Android package name"
+        required: false
+        default: "com.aliajafari.metagram"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve server URL
+        id: cfg
+        run: |
+          URL="${{ github.event.inputs.server_url }}"
+          if [ -z "$URL" ]; then URL="${{ vars.METAGRAM_SERVER_URL }}"; fi
+          if [ -z "$URL" ]; then echo "::error::Server URL is empty. Set repository variable METAGRAM_SERVER_URL or pass it as input."; exit 1; fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Android SDK / NDK / CMake
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;21.4.7075529 cmake;3.10.2.4988404"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Get Telegram for Android source (GPLv2+) and apply Metagram patch
+        run: |
+          git clone --depth 1 --branch release-11.4.2-5469 https://github.com/DrKLO/Telegram.git tg
+          python3 app/apply_patch.py tg "${{ steps.cfg.outputs.url }}" "${{ github.event.inputs.package || 'com.aliajafari.metagram' }}"
+
+      - name: Build APK
+        working-directory: tg
+        run: |
+          set -o pipefail
+          gradle :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace 2>&1 | tee ../build.log
+
+      - name: Collect APK
+        run: |
+          cp tg/TMessagesProj_App/build/outputs/apk/afat/release/app.apk Metagram.apk
+          ls -la Metagram.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Metagram-apk
+          path: Metagram.apk
+
+      - name: Publish release (easy download on phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" Metagram.apk --title "Metagram $TAG" \
+            --notes "Metagram APK. Built from Telegram for Android (GPLv2+) tag release-11.4.2-5469 plus the patch in this repository (app/)."
+
+      - name: Upload build log (when something fails)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
