@@ -81,8 +81,18 @@ print("OK network disabled (native_init=false, removed", n1, "resumeNetwork call
 wr(cm, s)
 
 # 3) login screen
-replace_once(os.path.join(SRC, "ui/LaunchActivity.java"), "presentFragment(new LoginActivity(availableAccount));",
-             "presentFragment(new MetagramLoginActivity(availableAccount));", "LaunchActivity login #1")
+n = 0
+for f in glob.glob(os.path.join(SRC, "ui/**/*.java"), recursive=True):
+    if f.endswith("/LoginActivity.java") or f.endswith("/MetagramLoginActivity.java"):
+        continue
+    t = rd(f)
+    t2 = re.sub(r"new LoginActivity\((availableAccount|freeAccount)\)", r"new MetagramLoginActivity(\1)", t)
+    t2 = t2.replace("instanceof LoginActivity", "instanceof MetagramLoginActivity")
+    if t2 != t:
+        wr(f, t2)
+        n += 1
+print("OK login references replaced in", n, "files")
+
 la = os.path.join(SRC, "ui/LaunchActivity.java")
 s = rd(la)
 span = method_span(s, "private BaseFragment getClientNotActivatedFragment()")
@@ -90,15 +100,7 @@ if not span:
     sys.exit("PATCH FAILED: getClientNotActivatedFragment")
 s = s[:span[0]] + "private BaseFragment getClientNotActivatedFragment() {\n        return new MetagramLoginActivity();\n    }" + s[span[1]:]
 wr(la, s)
-print("OK LaunchActivity login #2 (no intro screen)")
-replace_once(os.path.join(SRC, "ui/ProfileActivity.java"), "presentFragment(new LoginActivity(freeAccount));",
-             "presentFragment(new MetagramLoginActivity(freeAccount));", "ProfileActivity login")
-# fragments that are "the login page" must also be recognised for the drawer / back stack
-la = os.path.join(SRC, "ui/LaunchActivity.java")
-s = rd(la)
-s = s.replace("instanceof LoginActivity", "instanceof MetagramLoginActivity")
-wr(la, s)
-print("OK LaunchActivity instanceof checks")
+print("OK LaunchActivity login (no intro screen)")
 
 # 4) "coming soon" instead of error dialogs
 ac = os.path.join(SRC, "ui/Components/AlertsCreator.java")
@@ -110,11 +112,15 @@ s = s.replace(sig, sig + "\n        if (error != null && org.telegram.messenger.
 wr(ac, s)
 print("OK AlertsCreator.processError")
 
-# 5) drawer shows @username (we have no phone numbers)
-replace_once(os.path.join(SRC, "ui/Cells/DrawerProfileCell.java"),
-             'phoneTextView.setText(PhoneFormat.getInstance().format("+" + user.phone));',
-             'phoneTextView.setText(user.username != null ? "@" + user.username : "");',
-             "DrawerProfileCell phone")
+# 5) we have no phone numbers: show @username wherever the app formats the phone
+n = 0
+for f in glob.glob(os.path.join(SRC, "ui/**/*.java"), recursive=True):
+    t = rd(f)
+    t2 = t.replace('PhoneFormat.getInstance().format("+" + user.phone)', 'org.telegram.messenger.MetagramShim.phoneText(user)')
+    if t2 != t:
+        wr(f, t2)
+        n += 1
+print("OK phone display replaced in", n, "files")
 
 # 6) branding -------------------------------------------------------------
 gp = os.path.join(tg, "gradle.properties")
@@ -172,4 +178,3 @@ s = s.replace('abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"', 'abiFilt
 wr(ab, s)
 print("OK ABI filters (arm only)")
 print("ALL PATCHES APPLIED")
-

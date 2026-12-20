@@ -52,6 +52,10 @@ public class MetagramShim {
         prefs().edit().clear().apply();
     }
 
+    public static String phoneText(TLRPC.User u) {
+        return u != null && u.username != null ? "@" + u.username : "";
+    }
+
     public static long myId() {
         return prefs().getLong("uid", 0);
     }
@@ -111,9 +115,8 @@ public class MetagramShim {
         } else if (req instanceof TLRPC.TL_auth_logOut) {
             clearSession();
             respond(cb, cbTs, new TLRPC.TL_auth_loggedOut(), null);
-        } else if (req instanceof TLRPC.TL_account_updateStatus
-                || req instanceof TLRPC.TL_messages_setTyping
-                || req instanceof TLRPC.TL_messages_receivedMessages) {
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.updateStatus
+                || req instanceof TLRPC.TL_messages_setTyping) {
             respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
         } else if (req instanceof TLRPC.TL_contacts_getContacts) {
             TLRPC.TL_contacts_contacts r = new TLRPC.TL_contacts_contacts();
@@ -237,10 +240,10 @@ public class MetagramShim {
         JSONObject mj = r.getJSONObject("message");
         long me = myId();
         TLRPC.Message m = mkMessage(mj, me, false);
-        TLRPC.TL_updateMessageID uid = new TLRPC.TL_updateMessageID();
+        org.telegram.tgnet.tl.TL_update.TL_updateMessageID uid = new org.telegram.tgnet.tl.TL_update.TL_updateMessageID();
         uid.id = m.id;
         uid.random_id = req.random_id;
-        TLRPC.TL_updateNewMessage unm = new TLRPC.TL_updateNewMessage();
+        org.telegram.tgnet.tl.TL_update.TL_updateNewMessage unm = new org.telegram.tgnet.tl.TL_update.TL_updateNewMessage();
         unm.message = m;
         unm.pts = m.id;
         unm.pts_count = 1;
@@ -287,7 +290,7 @@ public class MetagramShim {
         JSONObject r = api("state", token, null);
         ArrayList<TLRPC.User> all = new ArrayList<>();
         addPeople(all, new ArrayList<TLRPC.Chat>(), r);
-        TLRPC.Vector v = new TLRPC.Vector();
+        org.telegram.tgnet.Vector<TLRPC.User> v = new org.telegram.tgnet.Vector<TLRPC.User>(null);
         for (TLRPC.InputUser iu : req.id) {
             long want = 0;
             if (iu instanceof TLRPC.TL_inputUserSelf) {
