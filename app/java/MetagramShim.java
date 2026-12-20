@@ -63,7 +63,28 @@ public class MetagramShim {
     // ---------------------------------------------------------------- entry point
 
     /** Always returns true: every request is answered here, nothing goes to Telegram. */
+    private static boolean telegramNetworkOn;
+
+    /** Language packs (Persian etc.) are the one thing downloaded from Telegram's own servers. */
+    private static boolean isLangPack(TLObject req) {
+        return req.getClass().getSimpleName().toLowerCase().startsWith("tl_langpack_");
+    }
+
     public static boolean handle(final int account, final TLObject req, final RequestDelegate cb, final RequestDelegateTimestamp cbTs) {
+        if (isLangPack(req)) {
+            synchronized (MetagramShim.class) {
+                if (!telegramNetworkOn) {
+                    telegramNetworkOn = true;
+                    try {
+                        org.telegram.tgnet.ConnectionsManager.native_setNetworkAvailable(account, true, ApplicationLoader.getCurrentNetworkType(), false);
+                        org.telegram.tgnet.ConnectionsManager.native_resumeNetwork(account, false);
+                    } catch (Throwable e) {
+                        FileLog.e(e);
+                    }
+                }
+            }
+            return false; // let the normal Telegram connection answer this one
+        }
         Utilities.globalQueue.postRunnable(() -> {
             try {
                 dispatch(account, req, cb, cbTs);
