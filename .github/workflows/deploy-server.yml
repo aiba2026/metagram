@@ -1,0 +1,31 @@
+name: Deploy server (Cloudflare)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths: ["server/**", ".github/workflows/deploy-server.yml"]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Deploy Worker
+        working-directory: server
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx --yes wrangler@3 deploy 2>&1 | tee ../deploy.log
+      - name: Show server address
+        run: |
+          URL=$(grep -o 'https://[A-Za-z0-9._-]*workers\.dev' deploy.log | head -1)
+          echo "### آدرس سرور / Server URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$URL\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Server URL: $URL"
