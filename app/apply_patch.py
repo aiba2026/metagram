@@ -125,11 +125,21 @@ if s == s2:
 wr(gp, s2)
 print("OK package =", package)
 
-for gj in (os.path.join(tg, "TMessagesProj/google-services.json"), os.path.join(tg, "TMessagesProj_App/google-services.json")):
-    if os.path.exists(gj):
-        s = rd(gj)
-        s = re.sub(r'("package_name"\s*:\s*)"org\.telegram\.messenger"', r'\1"' + package + '"', s)
-        wr(gj, s)
+import json
+for gj in glob.glob(os.path.join(tg, "*/google-services.json")):
+    d = json.loads(rd(gj))
+    have = {c["client_info"]["android_client_info"]["package_name"] for c in d["client"]}
+    extra = []
+    for c in list(d["client"]):
+        old = c["client_info"]["android_client_info"]["package_name"]
+        if old.startswith("org.telegram.messenger"):
+            new_name = package + old[len("org.telegram.messenger"):]
+            if new_name not in have:
+                c2 = json.loads(json.dumps(c))
+                c2["client_info"]["android_client_info"]["package_name"] = new_name
+                extra.append(c2)
+    d["client"].extend(extra)   # keep the originals: the library module still needs them
+    wr(gj, json.dumps(d, indent=2))
 print("OK google-services.json")
 
 n = 0
@@ -162,3 +172,4 @@ s = s.replace('abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"', 'abiFilt
 wr(ab, s)
 print("OK ABI filters (arm only)")
 print("ALL PATCHES APPLIED")
+
