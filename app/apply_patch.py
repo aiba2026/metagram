@@ -43,7 +43,8 @@ def method_span(s, signature):
 
 # 1) new classes ---------------------------------------------------------
 for name, sub in (("MetagramConfig", "messenger"), ("MetagramApi", "messenger"),
-                  ("MetagramShim", "messenger"), ("MetagramLoginActivity", "ui")):
+                  ("MetagramShim", "messenger"), ("MetagramLoginActivity", "ui"),
+                  ("MetagramLogoDrawable", "ui/Components"), ("MetagramLogoView", "ui/Components")):
     shutil.copy(os.path.join(here, "java", name + ".java"), os.path.join(SRC, sub, name + ".java"))
 cfg = os.path.join(SRC, "messenger/MetagramConfig.java")
 wr(cfg, rd(cfg).replace("__METAGRAM_SERVER_URL__", server_url))
@@ -145,6 +146,8 @@ EMAIL_UI = r'''
                 onNextPressed(null);
                 return true;
             });
+            org.telegram.ui.Components.MetagramLogoView logoView = new org.telegram.ui.Components.MetagramLogoView(context, 0xFF0866FF);
+            addView(logoView, 0, LayoutHelper.createLinear(330, 64, Gravity.CENTER_HORIZONTAL, 0, 0, 0, 24));
             int idx = indexOfChild(phoneOutlineView) + 1;
             addView(emailOutlineView, idx, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 58, 16, 24, 16, 8));
         }
@@ -289,8 +292,10 @@ replace_once(os.path.join(SRC, "messenger/LocaleController.java"),
 replace_once(os.path.join(SRC, "ui/DialogsActivity.java"),
     "logoDrawable = context.getResources().getDrawable(R.drawable.telegram_logo_2).mutate();\n"
     "                logoDrawable.setBounds(0, dp(2), logoDrawable.getIntrinsicWidth(), dp(2) + logoDrawable.getIntrinsicHeight());",
-    "logoDrawable = context.getResources().getDrawable(R.drawable.metagram_title).mutate();\n"
-    "                logoDrawable.setBounds(0, dp(3), dp(130), dp(3) + dp(22));",
+    "logoDrawable = new org.telegram.ui.Components.MetagramLogoDrawable();\n"
+    "                logoDrawable.setBounds(0, dp(1), dp(190), dp(1) + dp(32));\n"
+    "                ((org.telegram.ui.Components.MetagramLogoDrawable) logoDrawable).setInvalidator(() -> { if (actionBar != null) { actionBar.invalidate(); } });\n"
+    "                ((org.telegram.ui.Components.MetagramLogoDrawable) logoDrawable).start();",
     "chats screen title wordmark")
 for d in glob.glob(os.path.join(here, "res/drawable-nodpi")):
     dest = os.path.join(RES, "drawable-nodpi")
