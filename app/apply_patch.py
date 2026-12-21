@@ -86,27 +86,124 @@ s = s.replace("native_resumeNetwork(currentAccount, true);", "").replace("native
 print("OK network disabled (native_init=false, removed", n1, "resumeNetwork calls)")
 wr(cm, s)
 
-# 3) login screen
-n = 0
-for f in glob.glob(os.path.join(SRC, "ui/**/*.java"), recursive=True):
-    if f.endswith("/LoginActivity.java") or f.endswith("/MetagramLoginActivity.java"):
-        continue
-    t = rd(f)
-    t2 = re.sub(r"new LoginActivity\((availableAccount|freeAccount)\)", r"new MetagramLoginActivity(\1)", t)
-    t2 = t2.replace("instanceof LoginActivity", "instanceof MetagramLoginActivity")
-    if t2 != t:
-        wr(f, t2)
-        n += 1
-print("OK login references replaced in", n, "files")
-
+# 3) login screen: the OFFICIAL Telegram login, with an email instead of a phone number
 la = os.path.join(SRC, "ui/LaunchActivity.java")
 s = rd(la)
 span = method_span(s, "private BaseFragment getClientNotActivatedFragment()")
 if not span:
     sys.exit("PATCH FAILED: getClientNotActivatedFragment")
-s = s[:span[0]] + "private BaseFragment getClientNotActivatedFragment() {\n        return new MetagramLoginActivity();\n    }" + s[span[1]:]
+s = s[:span[0]] + "private BaseFragment getClientNotActivatedFragment() {\n        return new LoginActivity();\n    }" + s[span[1]:]
 wr(la, s)
-print("OK LaunchActivity login (no intro screen)")
+print("OK LaunchActivity: official login, no intro screen")
+
+LA = os.path.join(SRC, "ui/LoginActivity.java")
+s = rd(LA)
+
+def sub_once(old, new, what):
+    global s
+    if old not in s:
+        sys.exit("PATCH FAILED (anchor not found): " + what)
+    s = s.replace(old, new, 1)
+    print("OK", what)
+
+# phone view: email field instead of country / code / number
+EMAIL_UI = r'''
+        private EditTextBoldCursor emailField;
+        private OutlineTextContainerView emailOutlineView;
+
+        private void metagramBuildEmailUi(Context context) {
+            boolean fa = LocaleController.isRTL;
+            countryOutlineView.setVisibility(View.GONE);
+            phoneOutlineView.setVisibility(View.GONE);
+            if (syncContactsBox != null) {
+                syncContactsBox.setVisibility(View.GONE);
+            }
+            titleView.setText(fa ? "\u0627\u06CC\u0645\u06CC\u0644 \u0634\u0645\u0627" : "Your Email");
+            subtitleView.setText(fa ? "\u0628\u0631\u0627\u06CC \u0648\u0631\u0648\u062F\u060C \u0627\u06CC\u0645\u06CC\u0644 \u062E\u0648\u062F \u0631\u0627 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F. \u06CC\u06A9 \u06A9\u062F \u062A\u0623\u06CC\u06CC\u062F \u0628\u0631\u0627\u06CC\u062A\u0627\u0646 \u0627\u06CC\u0645\u06CC\u0644 \u0645\u06CC\u200C\u0634\u0648\u062F." : "Enter your email address. We will send you a confirmation code.");
+
+            emailField = new EditTextBoldCursor(context);
+            emailField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            emailField.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
+            emailField.setSingleLine(true);
+            emailField.setBackground(null);
+            emailField.setPadding(0, 0, 0, 0);
+            emailField.setHint("name@example.com");
+            emailField.setTextDirection(View.TEXT_DIRECTION_LTR);
+            emailField.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
+            emailField.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            emailField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            emailField.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteHintText));
+            emailField.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteInputFieldActivated));
+            emailField.setCursorSize(dp(20));
+            emailField.setCursorWidth(1.5f);
+
+            emailOutlineView = new OutlineTextContainerView(context);
+            emailOutlineView.setText(fa ? "\u0627\u06CC\u0645\u06CC\u0644" : "Email");
+            emailOutlineView.addView(emailField, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_VERTICAL, 16, 8, 16, 8));
+            emailField.setOnFocusChangeListener((v, hasFocus) -> emailOutlineView.animateSelection(hasFocus ? 1 : 0));
+            emailField.setOnEditorActionListener((v, actionId, event) -> {
+                onNextPressed(null);
+                return true;
+            });
+            int idx = indexOfChild(phoneOutlineView) + 1;
+            addView(emailOutlineView, idx, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 58, 16, 24, 16, 8));
+        }
+
+        private void metagramNext() {
+            if (getParentActivity() == null || nextPressed || emailField == null) {
+                return;
+            }
+            final String email = emailField.getText().toString().trim().toLowerCase();
+            if (!email.matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$")) {
+                onFieldError(emailOutlineView, false);
+                return;
+            }
+            final Bundle params = new Bundle();
+            params.putString("phone", email);
+            params.putString("ephone", email);
+            params.putString("phoneFormated", email);
+            TLRPC.TL_auth_sendCode sendCode = new TLRPC.TL_auth_sendCode();
+            sendCode.api_hash = BuildVars.APP_HASH;
+            sendCode.api_id = BuildVars.APP_ID;
+            sendCode.phone_number = email;
+            sendCode.settings = new TLRPC.TL_codeSettings();
+            nextPressed = true;
+            int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(sendCode, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                nextPressed = false;
+                if (error == null && response instanceof TLRPC.auth_SentCode) {
+                    fillNextCodeParams(params, (TLRPC.auth_SentCode) response);
+                } else {
+                    needShowAlert(getString(R.string.AppName), error != null && error.text != null ? error.text : "?");
+                }
+                needHideProgress(false);
+            }), ConnectionsManager.RequestFlagFailOnServerErrors | ConnectionsManager.RequestFlagWithoutLogin | ConnectionsManager.RequestFlagEnableUnauthorized);
+            needShowProgress(reqId);
+        }
+'''
+sub_once("            loadCountries();\n        }\n\n        private void loadCountries() {\n",
+         "            loadCountries();\n            metagramBuildEmailUi(context);\n        }\n\n        private void loadCountries() {\n", "build email UI at the end of PhoneView constructor")
+sub_once("        private void loadCountries() {\n", EMAIL_UI + "\n        private void loadCountries() {\n", "email UI + send methods in PhoneView")
+sub_once("        public void onNextPressed(String code) {\n            if (getParentActivity() == null || nextPressed || isRequestingFirebaseSms) {",
+         "        public void onNextPressed(String code) {\n            if (org.telegram.messenger.MetagramShim.EMAIL_LOGIN) {\n                metagramNext();\n                return;\n            }\n            if (getParentActivity() == null || nextPressed || isRequestingFirebaseSms) {", "PhoneView.onNextPressed -> email")
+sub_once("            AndroidUtilities.runOnUIThread(() -> {\n                if (phoneField != null) {\n                    if (needRequestPermissions) {",
+         "            AndroidUtilities.runOnUIThread(() -> {\n                if (emailField != null) {\n                    emailField.requestFocus();\n                    AndroidUtilities.showKeyboard(emailField);\n                    return;\n                }\n                if (phoneField != null) {\n                    if (needRequestPermissions) {", "PhoneView.onShow focuses email")
+sub_once("            if (numberFilled || activityMode != MODE_LOGIN) {", "            if (org.telegram.messenger.MetagramShim.EMAIL_LOGIN || numberFilled || activityMode != MODE_LOGIN) {", "no SIM number auto-fill")
+sub_once("        public boolean hasCustomKeyboard() {\n            return true;\n        }", "        public boolean hasCustomKeyboard() {\n            return !org.telegram.messenger.MetagramShim.EMAIL_LOGIN;\n        }", "system keyboard on the email page")
+
+# code page: show the email, not a phone number
+cnt = s.count("PhoneFormat.getInstance().format(phone)")
+s = s.replace("PhoneFormat.getInstance().format(phone)", "org.telegram.messenger.MetagramShim.fmtPhone(phone)")
+print("OK code page keeps the email as typed (", cnt, "places )")
+old_sms = 'LocaleController.formatString("SentSmsCode", R.string.SentSmsCode, LocaleController.addNbsp(number))'
+if old_sms not in s:
+    sys.exit("PATCH FAILED: SentSmsCode text")
+s = s.replace(old_sms, "org.telegram.messenger.MetagramShim.sentText(number, " + old_sms + ")")
+print("OK code page text")
+
+# after login: our own minimal finish (start polling, skip phone/SIM/contact-sync extras)
+sub_once("        MessagesController.getInstance(currentAccount).putUser(res.user, false);\n        ContactsController.getInstance(currentAccount).checkAppAccount();",
+         "        MessagesController.getInstance(currentAccount).putUser(res.user, false);\n        if (org.telegram.messenger.MetagramShim.EMAIL_LOGIN) {\n            org.telegram.messenger.MetagramShim.resumePolling(currentAccount);\n            needFinishActivity(afterSignup, false, 0);\n            return;\n        }\n        ContactsController.getInstance(currentAccount).checkAppAccount();", "onAuthSuccess minimal finish")
+wr(LA, s)
 
 # 4) "coming soon" instead of error dialogs
 ac = os.path.join(SRC, "ui/Components/AlertsCreator.java")

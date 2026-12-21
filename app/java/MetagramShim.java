@@ -112,6 +112,32 @@ public class MetagramShim {
     }
 
     private static void dispatch(int account, TLObject req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        if (req instanceof TLRPC.TL_auth_sendCode) {
+            emailCode(((TLRPC.TL_auth_sendCode) req).phone_number, cb, cbTs);
+            return;
+        } else if (req instanceof TLRPC.TL_auth_resendCode) {
+            emailCode(((TLRPC.TL_auth_resendCode) req).phone_number, cb, cbTs);
+            return;
+        } else if (req instanceof TLRPC.TL_auth_signIn) {
+            TLRPC.TL_auth_signIn si = (TLRPC.TL_auth_signIn) req;
+            emailVerify(si.phone_number, si.phone_code, null, null, cb, cbTs);
+            return;
+        } else if (req instanceof TLRPC.TL_auth_signUp) {
+            TLRPC.TL_auth_signUp su = (TLRPC.TL_auth_signUp) req;
+            String saved;
+            synchronized (pendingCodes) {
+                saved = pendingCodes.get(su.phone_number);
+            }
+            if (saved == null) {
+                respond(cb, cbTs, null, err(400, "PHONE_CODE_EXPIRED"));
+            } else {
+                emailVerify(su.phone_number, saved, su.first_name, su.last_name, cb, cbTs);
+            }
+            return;
+        } else if (req instanceof TLRPC.TL_auth_cancelCode) {
+            respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
+            return;
+        }
         String token = getToken();
         if (token == null) {
             respond(cb, cbTs, null, err(400, "NO_SESSION"));
@@ -529,6 +555,129 @@ public class MetagramShim {
         try {
             Thread.sleep(ms);
         } catch (InterruptedException ignore) {
+        }
+    }
+
+    // ------------------------------------------------------------------ email login (official Telegram screens)
+
+    /** The official login screens ask for a "phone number"; we feed them an email address instead. */
+    public static final boolean EMAIL_LOGIN = true;
+
+    private static final java.util.HashMap<String, String> pendingCodes = new java.util.HashMap<>();
+
+    public static boolean isEmail(String s) {
+        return s != null && s.indexOf('@') >= 0;
+    }
+
+    /** Phone formatting that leaves email addresses alone. */
+    public static String fmtPhone(String p) {
+        if (isEmail(p)) {
+            return p;
+        }
+        return org.telegram.PhoneFormat.PhoneFormat.getInstance().format(p);
+    }
+
+    /** "We sent a code to <email>" text for the code screen; other cases keep the original text. */
+    public static String sentText(String number, String original) {
+        if (!isEmail(number)) {
+            return original;
+        }
+        String clean = number.replace('\u00A0', ' ');
+        if (org.telegram.messenger.LocaleController.isRTL) {
+            return "\u06A9\u062F \u06F6 \u0631\u0642\u0645\u06CC \u0631\u0627 \u0628\u0647 \u0627\u06CC\u0645\u06CC\u0644 **" + clean + "** \u0641\u0631\u0633\u062A\u0627\u062F\u06CC\u0645.\n\u0627\u06AF\u0631 \u0646\u06CC\u0627\u0645\u062F\u060C \u067E\u0648\u0634\u0647\u0654 \u0627\u0633\u067E\u0645 \u0631\u0627 \u0647\u0645 \u0646\u06AF\u0627\u0647 \u06A9\u0646\u06CC\u062F.";
+        }
+        return "We sent a 6-digit code to **" + clean + "**.\nIf it does not arrive, check your spam folder.";
+    }
+
+    /** Persian/English message for a server error code (shown by the login screens). */
+    public static String loginErrorText(String code) {
+        boolean fa = org.telegram.messenger.LocaleController.isRTL;
+        if (code == null) {
+            code = "";
+        }
+        switch (code) {
+            case "BAD_EMAIL":
+                return fa ? "\u0627\u06CC\u0645\u06CC\u0644 \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A." : "Invalid email address.";
+            case "WAIT":
+                return fa ? "\u0686\u0646\u062F \u0644\u062D\u0638\u0647 \u0635\u0628\u0631 \u06A9\u0646\u06CC\u062F \u0648 \u062F\u0648\u0628\u0627\u0631\u0647 \u06A9\u062F \u0628\u06AF\u06CC\u0631\u06CC\u062F." : "Please wait a moment before asking for another code.";
+            case "TOO_MANY_CODES":
+                return fa ? "\u062A\u0639\u062F\u0627\u062F \u062F\u0631\u062E\u0648\u0627\u0633\u062A\u200C\u0647\u0627 \u0632\u06CC\u0627\u062F \u0634\u062F. \u06CC\u06A9 \u0633\u0627\u0639\u062A \u062F\u06CC\u06AF\u0631 \u0627\u0645\u062A\u062D\u0627\u0646 \u06A9\u0646\u06CC\u062F." : "Too many requests. Try again in an hour.";
+            case "FULL":
+                return fa ? "\u0638\u0631\u0641\u06CC\u062A \u0633\u0627\u062E\u062A \u062D\u0633\u0627\u0628 \u062C\u062F\u06CC\u062F \u067E\u0631 \u0634\u062F\u0647 \u0627\u0633\u062A." : "No room for new accounts.";
+            case "MAIL_NOT_CONFIGURED":
+                return fa ? "\u0627\u0631\u0633\u0627\u0644 \u0627\u06CC\u0645\u06CC\u0644 \u0631\u0648\u06CC \u0633\u0631\u0648\u0631 \u0647\u0646\u0648\u0632 \u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A." : "Email sending is not set up on the server yet.";
+            case "MAIL_FAILED":
+                return fa ? "\u0627\u06CC\u0645\u06CC\u0644 \u0641\u0631\u0633\u062A\u0627\u062F\u0647 \u0646\u0634\u062F. \u06A9\u0645\u06CC \u0628\u0639\u062F \u062F\u0648\u0628\u0627\u0631\u0647 \u0627\u0645\u062A\u062D\u0627\u0646 \u06A9\u0646\u06CC\u062F." : "The email could not be sent. Try again shortly.";
+            case "NETWORK":
+                return fa ? "\u0627\u062A\u0635\u0627\u0644 \u0628\u0647 \u0633\u0631\u0648\u0631 \u0628\u0631\u0642\u0631\u0627\u0631 \u0646\u0634\u062F. \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u06CC\u0627 \u0641\u06CC\u0644\u062A\u0631\u0634\u06A9\u0646 \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F." : "Could not reach the server. Check your internet or VPN.";
+            default:
+                return (fa ? "\u062E\u0637\u0627\u06CC \u0633\u0631\u0648\u0631: " : "Server error: ") + code;
+        }
+    }
+
+    private static void emailCode(String email, RequestDelegate cb, RequestDelegateTimestamp cbTs) {
+        try {
+            JSONObject b = new JSONObject();
+            b.put("op", "code_send");
+            b.put("email", email == null ? "" : email.trim().toLowerCase());
+            JSONObject r = MetagramApi.call(b);
+            TLRPC.TL_auth_sentCode sc = new TLRPC.TL_auth_sentCode();
+            TLRPC.TL_auth_sentCodeTypeSms type = new TLRPC.TL_auth_sentCodeTypeSms();
+            type.length = 6;
+            sc.type = type;
+            sc.phone_code_hash = "metagram";
+            sc.next_type = new TLRPC.TL_auth_codeTypeSms();
+            sc.timeout = r.optInt("wait", 60);
+            sc.flags = 2 | 4;
+            respond(cb, cbTs, sc, null);
+        } catch (MetagramApi.ApiException e) {
+            respond(cb, cbTs, null, err(400, loginErrorText(e.code)));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            respond(cb, cbTs, null, err(400, loginErrorText("NETWORK")));
+        }
+    }
+
+    private static void emailVerify(String email, String code, String first, String last, RequestDelegate cb, RequestDelegateTimestamp cbTs) {
+        email = email == null ? "" : email.trim().toLowerCase();
+        try {
+            JSONObject b = new JSONObject();
+            b.put("op", "code_verify");
+            b.put("email", email);
+            b.put("code", code == null ? "" : code.trim());
+            if (first != null && first.length() > 0) {
+                b.put("first_name", first);
+                b.put("last_name", last == null ? "" : last);
+            }
+            JSONObject r = MetagramApi.call(b);
+            if (r.optBoolean("need_signup", false)) {
+                synchronized (pendingCodes) {
+                    pendingCodes.put(email, code);
+                }
+                respond(cb, cbTs, new TLRPC.TL_auth_authorizationSignUpRequired(), null);
+                return;
+            }
+            synchronized (pendingCodes) {
+                pendingCodes.remove(email);
+            }
+            JSONObject me = r.getJSONObject("me");
+            saveSession(r.getString("token"), me.optLong("id"), me.optString("username"));
+            TLRPC.TL_auth_authorization a = new TLRPC.TL_auth_authorization();
+            a.user = mkUser(me.optLong("id"), me.optString("username"), me.optString("name"), true);
+            respond(cb, cbTs, a, null);
+        } catch (MetagramApi.ApiException e) {
+            String t;
+            if ("CODE_INVALID".equals(e.code)) {
+                t = "PHONE_CODE_INVALID";
+            } else if ("CODE_EXPIRED".equals(e.code)) {
+                t = "PHONE_CODE_EXPIRED";
+            } else {
+                t = loginErrorText(e.code);
+            }
+            respond(cb, cbTs, null, err(400, t));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            respond(cb, cbTs, null, err(400, loginErrorText("NETWORK")));
         }
     }
 
