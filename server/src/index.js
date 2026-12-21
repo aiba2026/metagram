@@ -58,6 +58,11 @@ async function sendMail(env, to, code) {
   throw new Error("MAIL_NOT_CONFIGURED");
 }
 
+const USERNAME_RE = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
+const RESERVED = new Set(["metagram", "admin", "support", "telegram", "root", "system"]);
+const COLS = "id, username, name, first, last, bio, email, email_find AS find, email_see AS see";
+const now = () => Math.floor(Date.now() / 1000);
+
 export class Hub extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -66,49 +71,135 @@ export class Hub extends DurableObject {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS users(
       id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE COLLATE NOCASE NOT NULL,
       salt TEXT NOT NULL, hash TEXT NOT NULL, created INTEGER NOT NULL)`);
-    for (const col of ["email TEXT", "name TEXT"]) {
+    for (const col of ["email TEXT", "name TEXT", "first TEXT", "last TEXT", "bio TEXT",
+      "email_find INTEGER DEFAULT 1", "email_see INTEGER DEFAULT 0"]) {
       try { this.sql.exec("ALTER TABLE users ADD COLUMN " + col); } catch (e) { /* column already there */ }
     }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS codes(
       email TEXT PRIMARY KEY, hash TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
       sent INTEGER NOT NULL, hour_start INTEGER NOT NULL, hour_count INTEGER NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL)`);
+    for (const col of ["device TEXT", "created INTEGER", "last INTEGER", "ip TEXT"]) {
+      try { this.sql.exec("ALTER TABLE sessions ADD COLUMN " + col); } catch (e) { /* column already there */ }
+    }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, text TEXT NOT NULL,
       date INTEGER NOT NULL, rid TEXT)`);
+    try { this.sql.exec("ALTER TABLE messages ADD COLUMN peer INTEGER DEFAULT 0"); } catch (e) { /* column already there */ }
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS reads(user_id INTEGER NOT NULL, peer INTEGER NOT NULL, last INTEGER NOT NULL,
+      PRIMARY KEY(user_id, peer))`);
     if (this.sql.exec("SELECT COUNT(*) AS c FROM messages").toArray()[0].c === 0) {
-      this.sql.exec("INSERT INTO messages(user_id, text, date) VALUES(?,?,?)", SYSTEM_ID,
-        "به گروه عمومی متاگرام خوش آمدید 👋", Math.floor(Date.now() / 1000));
+      this.sql.exec("INSERT INTO messages(user_id, text, date, peer) VALUES(?,?,?,0)", SYSTEM_ID,
+        "به گروه عمومی متاگرام خوش آمدید 👋", now());
     }
   }
 
-  userRow(id) {
-    return this.sql.exec("SELECT id, username, COALESCE(name, username) AS name FROM users WHERE id = ?", id).toArray()[0];
+  // ---------------------------------------------------------------- users
+
+  /** can a viewer see this user's email? see: 0 nobody, 1 everybody, 2 people I have a private chat with */
+  knows(a, b) {
+    return this.sql.exec(
+      "SELECT 1 FROM messages WHERE peer <> 0 AND ((user_id = ? AND peer = ?) OR (user_id = ? AND peer = ?)) LIMIT 1",
+      a, b, b, a).toArray().length > 0;
   }
-  auth(token) {
-    if (!token) return null;
-    const r = this.sql.exec("SELECT user_id FROM sessions WHERE token = ?", String(token)).toArray()[0];
-    return r ? r.user_id : null;
+  userOut(r, viewer) {
+    const unset = String(r.username).startsWith("~");
+    const first = r.first != null ? r.first : (r.name != null ? r.name : (unset ? "" : r.username));
+    const last = r.last != null ? r.last : "";
+    const o = { id: r.id, username: unset ? "" : r.username, first, last, name: (first + " " + last).trim(),
+      bio: r.bio || "" };
+    if (r.id === viewer) { o.email = r.email || ""; o.find = r.find; o.see = r.see; }
+    else if (r.email && (r.see === 1 || (r.see === 2 && this.knows(r.id, viewer)))) o.email = r.email;
+    return o;
   }
-  lastId() {
-    const r = this.sql.exec("SELECT COALESCE(MAX(id),0) AS m FROM messages").toArray()[0];
-    return r.m;
+  userRow(id, viewer) {
+    const r = this.sql.exec("SELECT " + COLS + " FROM users WHERE id = ?", id).toArray()[0];
+    return r ? this.userOut(r, viewer == null ? id : viewer) : null;
   }
-  allUsers() {
-    const rows = this.sql.exec("SELECT id, username, COALESCE(name, username) AS name FROM users ORDER BY id").toArray();
-    rows.push({ id: SYSTEM_ID, username: "metagram", name: "متاگرام" });
+  allUsers(viewer) {
+    const rows = this.sql.exec("SELECT " + COLS + " FROM users ORDER BY id").toArray().map((r) => this.userOut(r, viewer));
+    rows.push({ id: SYSTEM_ID, username: "metagram", first: "متاگرام", last: "", name: "متاگرام", bio: "" });
     return rows;
   }
-  msgs(afterId, limit) {
-    return this.sql.exec(
-      "SELECT id, user_id AS u, text, date FROM messages WHERE id > ? ORDER BY id ASC LIMIT ?", afterId, limit).toArray();
+  usersOut(rows, viewer) {
+    return rows.map((r) => this.userOut(r, viewer));
   }
   count() {
     return this.sql.exec("SELECT COUNT(*) AS c FROM users").toArray()[0].c + 1;
   }
+
+  // ---------------------------------------------------------------- sessions
+
+  auth(token, request) {
+    if (!token) return null;
+    const r = this.sql.exec("SELECT rowid AS rid, user_id, last FROM sessions WHERE token = ?", String(token)).toArray()[0];
+    if (!r) return null;
+    const t = now();
+    if (!r.last || t - r.last > 60) this.sql.exec("UPDATE sessions SET last = ? WHERE token = ?", t, String(token));
+    this.currentSession = r.rid;
+    return r.user_id;
+  }
+  listSessions(uid) {
+    return this.sql.exec("SELECT rowid AS id, device, created, last, ip FROM sessions WHERE user_id = ? ORDER BY COALESCE(last,0) DESC", uid)
+      .toArray().map((r) => {
+        let d = {};
+        try { d = JSON.parse(r.device || "{}"); } catch (e) { /* old rows */ }
+        return { id: r.id, current: r.id === this.currentSession, created: r.created || 0, last: r.last || r.created || 0,
+          model: d.model || "", platform: d.platform || "", system: d.system || "", app: d.app || "", ip: r.ip || "", country: d.country || "" };
+      });
+  }
+
+  // ---------------------------------------------------------------- messages
+
+  /** newest message id the user can see (group + own private chats) */
+  lastId(uid) {
+    return this.sql.exec(
+      "SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE peer = 0 OR user_id = ? OR peer = ?", uid, uid).toArray()[0].m;
+  }
+  visible(uid, afterId, limit) {
+    return this.sql.exec(
+      "SELECT id, user_id AS u, COALESCE(peer,0) AS p, text, date FROM messages WHERE id > ? AND (COALESCE(peer,0) = 0 OR user_id = ? OR peer = ?) ORDER BY id ASC LIMIT ?",
+      afterId, uid, uid, limit).toArray();
+  }
+  convo(uid, peer, before, limit) {
+    if (!peer) {
+      return this.sql.exec(
+        "SELECT id, user_id AS u, 0 AS p, text, date FROM messages WHERE COALESCE(peer,0) = 0 AND id < ? ORDER BY id DESC LIMIT ?", before, limit).toArray();
+    }
+    return this.sql.exec(
+      "SELECT id, user_id AS u, peer AS p, text, date FROM messages WHERE id < ? AND ((user_id = ? AND peer = ?) OR (user_id = ? AND peer = ? AND ? <> ?)) ORDER BY id DESC LIMIT ?",
+      before, uid, peer, peer, uid, peer, uid, limit).toArray();
+  }
+  lastRead(uid, peer) {
+    const r = this.sql.exec("SELECT last FROM reads WHERE user_id = ? AND peer = ?", uid, peer).toArray()[0];
+    return r ? r.last : 0;
+  }
+  dialogs(uid) {
+    const out = [];
+    const g = this.convo(uid, 0, 2147483647, 1)[0];
+    if (g) out.push({ p: 0, m: g, read_in: this.lastRead(uid, 0), read_out: 0, unread: this.unread(uid, 0) });
+    const others = this.sql.exec(
+      "SELECT CASE WHEN user_id = ? THEN peer ELSE user_id END AS o, MAX(id) AS mid FROM messages WHERE peer <> 0 AND (user_id = ? OR peer = ?) GROUP BY o ORDER BY mid DESC",
+      uid, uid, uid).toArray();
+    for (const o of others) {
+      const m = this.sql.exec("SELECT id, user_id AS u, peer AS p, text, date FROM messages WHERE id = ?", o.mid).toArray()[0];
+      out.push({ p: o.o, m, read_in: this.lastRead(uid, o.o), read_out: o.o === uid ? 0 : this.lastRead(o.o, uid), unread: this.unread(uid, o.o) });
+    }
+    return out;
+  }
+  unread(uid, peer) {
+    const since = this.lastRead(uid, peer);
+    if (!peer) {
+      return this.sql.exec("SELECT COUNT(*) AS c FROM messages WHERE COALESCE(peer,0) = 0 AND user_id <> ? AND user_id <> ? AND id > ?", uid, SYSTEM_ID, since).toArray()[0].c;
+    }
+    if (peer === uid) return 0;
+    return this.sql.exec("SELECT COUNT(*) AS c FROM messages WHERE user_id = ? AND peer = ? AND id > ?", peer, uid, since).toArray()[0].c;
+  }
   wake() {
     for (const w of [...this.waiters]) w();
   }
+
+  // ---------------------------------------------------------------- requests
 
   async fetch(request) {
     let b;
@@ -116,41 +207,56 @@ export class Hub extends DurableObject {
     const op = b.op;
     try {
       if (op === "code_send") return await this.opCodeSend(b);
-      if (op === "code_verify") return await this.opCodeVerify(b);
+      if (op === "code_verify") return await this.opCodeVerify(b, request);
+      if (op === "username_check" && !b.token) return json({ ok: true, ...this.checkUsername(b.username, 0) });
       const uid = this.auth(b.token);
       if (!uid) return json({ ok: false, error: "AUTH" }, 401);
       const me = this.userRow(uid);
+      if (!me) return json({ ok: false, error: "AUTH" }, 401);
       const base = { ok: true, group: { id: GROUP_ID, title: this.env.GROUP_TITLE || "Public group", count: this.count() } };
       if (op === "state") {
-        return json({ ...base, me, last: this.lastId(), users: this.allUsers(), now: Math.floor(Date.now() / 1000) });
+        return json({ ...base, me, last: this.lastId(uid), users: this.allUsers(uid), now: now() });
       }
       if (op === "history") {
-        // newest first, ids lower than "before" (0 = from the end)
+        const peer = Number(b.peer) > 0 ? Number(b.peer) : 0;
         const before = Number(b.before) > 0 ? Number(b.before) : 2147483647;
         const limit = Math.min(Math.max(Number(b.limit) || 30, 1), 100);
-        const rows = this.sql.exec(
-          "SELECT id, user_id AS u, text, date FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?", before, limit).toArray();
-        return json({ ...base, me, messages: rows, last: this.lastId(), users: this.allUsers() });
+        const rows = this.convo(uid, peer, before, limit);
+        return json({ ...base, me, messages: rows, last: this.lastId(uid), users: this.allUsers(uid) });
+      }
+      if (op === "dialogs") {
+        return json({ ...base, me, dialogs: this.dialogs(uid), last: this.lastId(uid), users: this.allUsers(uid) });
       }
       if (op === "send") {
         const text = String(b.text || "").slice(0, 4000);
         if (!text.trim()) return json({ ok: false, error: "EMPTY" }, 400);
+        const peer = Number(b.peer) > 0 ? Number(b.peer) : 0;
+        if (peer && peer !== SYSTEM_ID && !this.sql.exec("SELECT 1 FROM users WHERE id = ?", peer).toArray().length)
+          return json({ ok: false, error: "PEER_INVALID" }, 400);
+        if (peer === SYSTEM_ID) return json({ ok: false, error: "PEER_INVALID" }, 400);
         const rid = b.rid ? String(b.rid) : null;
         if (rid) {
           const dup = this.sql.exec("SELECT id, date FROM messages WHERE user_id = ? AND rid = ?", uid, rid).toArray()[0];
-          if (dup) return json({ ...base, me, message: { id: dup.id, u: uid, text, date: dup.date } });
+          if (dup) return json({ ...base, me, users: this.allUsers(uid), message: { id: dup.id, u: uid, p: peer, text, date: dup.date } });
         }
-        const date = Math.floor(Date.now() / 1000);
+        const date = now();
         const r = this.sql.exec(
-          "INSERT INTO messages(user_id, text, date, rid) VALUES(?,?,?,?) RETURNING id", uid, text, date, rid).toArray()[0];
+          "INSERT INTO messages(user_id, text, date, rid, peer) VALUES(?,?,?,?,?) RETURNING id", uid, text, date, rid, peer).toArray()[0];
         this.wake();
-        return json({ ...base, me, message: { id: r.id, u: uid, text, date } });
+        const prev = this.sql.exec(
+          "SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE id < ? AND (COALESCE(peer,0) = 0 OR user_id = ? OR peer = ?)", r.id, uid, uid).toArray()[0].m;
+        return json({ ...base, me, users: this.allUsers(uid), prev, message: { id: r.id, u: uid, p: peer, text, date } });
+      }
+      if (op === "read") {
+        const peer = Number(b.peer) > 0 ? Number(b.peer) : 0;
+        const max = Math.max(Number(b.max_id) || 0, 0);
+        this.sql.exec("INSERT INTO reads(user_id, peer, last) VALUES(?,?,?) ON CONFLICT(user_id, peer) DO UPDATE SET last = MAX(last, excluded.last)", uid, peer, max);
+        return json({ ok: true });
       }
       if (op === "poll") {
-        // long-poll: wait up to ~20s for messages with id > since
         const since = Math.max(Number(b.since) || 0, 0);
         const wait = Math.min(Math.max(Number(b.wait) || 0, 0), 25) * 1000;
-        const have = () => this.lastId() > since;
+        const have = () => this.lastId(uid) > since;
         if (!have() && wait > 0) {
           await new Promise((resolve) => {
             let done = false;
@@ -160,8 +266,82 @@ export class Hub extends DurableObject {
             this.waiters.add(check);
           });
         }
-        const rows = this.msgs(since, 100);
-        return json({ ...base, me, messages: rows, last: this.lastId(), users: rows.length ? this.allUsers() : [] });
+        const rows = this.visible(uid, since, 100);
+        return json({ ...base, me, messages: rows, last: this.lastId(uid), users: rows.length ? this.allUsers(uid) : [] });
+      }
+      // ---- people
+      if (op === "find") {
+        const q = String(b.q || "").trim().replace(/^@/, "").toLowerCase().slice(0, 100);
+        let rows = [];
+        if (q.length >= 2) {
+          if (q.includes("@")) {
+            rows = this.sql.exec("SELECT " + COLS + " FROM users WHERE email = ? AND COALESCE(email_find,1) = 1 AND id <> ?", q, uid).toArray();
+          } else {
+            const esc = q.replace(/[\\%_]/g, (c) => "\\" + c);
+            rows = this.sql.exec(
+              "SELECT " + COLS + " FROM users WHERE id <> ? AND ((username LIKE ? ESCAPE '\\' AND username NOT LIKE '~%') OR LOWER(COALESCE(name, '')) LIKE ? ESCAPE '\\') ORDER BY id LIMIT 20",
+              uid, esc + "%", "%" + esc + "%").toArray();
+          }
+        }
+        return json({ ok: true, users: this.usersOut(rows, uid) });
+      }
+      if (op === "resolve") {
+        const q = String(b.username || "").trim().replace(/^@/, "");
+        const r = this.sql.exec("SELECT " + COLS + " FROM users WHERE username = ? AND username NOT LIKE '~%'", q).toArray()[0];
+        if (!r) return json({ ok: false, error: "USERNAME_NOT_OCCUPIED" }, 404);
+        return json({ ok: true, user: this.userOut(r, uid) });
+      }
+      if (op === "user") {
+        const id = Number(b.id) || 0;
+        const u = id === SYSTEM_ID ? { id: SYSTEM_ID, username: "metagram", first: "متاگرام", last: "", name: "متاگرام", bio: "" } : this.userRow(id, uid);
+        if (!u) return json({ ok: false, error: "USER_ID_INVALID" }, 404);
+        return json({ ok: true, user: u });
+      }
+      // ---- profile
+      if (op === "profile_set") {
+        const cur = this.sql.exec("SELECT first, last, name, bio FROM users WHERE id = ?", uid).toArray()[0];
+        let first = b.first != null ? String(b.first).trim().slice(0, 40) : (cur.first != null ? cur.first : cur.name || "");
+        const last = b.last != null ? String(b.last).trim().slice(0, 40) : (cur.last || "");
+        const bio = b.bio != null ? String(b.bio).trim().slice(0, 70) : (cur.bio || "");
+        if (!first) return json({ ok: false, error: "FIRSTNAME_INVALID" }, 400);
+        this.sql.exec("UPDATE users SET first = ?, last = ?, name = ?, bio = ? WHERE id = ?", first, last, (first + " " + last).trim(), bio, uid);
+        this.wake();
+        return json({ ok: true, me: this.userRow(uid) });
+      }
+      if (op === "username_check") return json({ ok: true, ...this.checkUsername(b.username, uid) });
+      if (op === "username_set") {
+        const name = String(b.username || "").trim();
+        if (name === "") {
+          this.sql.exec("UPDATE users SET username = ? WHERE id = ?", "~" + rnd(5), uid);
+          return json({ ok: true, me: this.userRow(uid) });
+        }
+        const c = this.checkUsername(name, uid);
+        if (!c.valid) return json({ ok: false, error: "USERNAME_INVALID" }, 400);
+        if (!c.available) return json({ ok: false, error: "USERNAME_OCCUPIED" }, 400);
+        this.sql.exec("UPDATE users SET username = ? WHERE id = ?", name, uid);
+        return json({ ok: true, me: this.userRow(uid) });
+      }
+      // ---- privacy of the email address
+      if (op === "privacy_get") return json({ ok: true, see: me.see, find: me.find });
+      if (op === "privacy_set") {
+        const v = (x) => (x === 0 || x === 1 || x === 2 ? x : null);
+        const see = v(b.see), find = v(b.find);
+        if (see != null) this.sql.exec("UPDATE users SET email_see = ? WHERE id = ?", see, uid);
+        if (find != null) this.sql.exec("UPDATE users SET email_find = ? WHERE id = ?", find, uid);
+        const m = this.userRow(uid);
+        return json({ ok: true, see: m.see, find: m.find });
+      }
+      // ---- devices
+      if (op === "sessions") return json({ ok: true, sessions: this.listSessions(uid) });
+      if (op === "kill") {
+        const id = Number(b.id) || 0;
+        if (id === this.currentSession) return json({ ok: false, error: "FRESH_RESET_AUTH_REQUIRED" }, 400);
+        this.sql.exec("DELETE FROM sessions WHERE rowid = ? AND user_id = ?", id, uid);
+        return json({ ok: true });
+      }
+      if (op === "kill_others") {
+        this.sql.exec("DELETE FROM sessions WHERE user_id = ? AND rowid <> ?", uid, this.currentSession);
+        return json({ ok: true });
       }
       return json({ ok: false, error: "UNKNOWN_OP" }, 400);
     } catch (e) {
@@ -169,13 +349,25 @@ export class Hub extends DurableObject {
     }
   }
 
-  session(row) {
+  checkUsername(name, uid) {
+    name = String(name || "").trim();
+    const valid = USERNAME_RE.test(name) && !RESERVED.has(name.toLowerCase());
+    if (!valid) return { valid: false, available: false };
+    const r = this.sql.exec("SELECT id FROM users WHERE username = ?", name).toArray()[0];
+    return { valid: true, available: !r || r.id === uid };
+  }
+
+  session(row, request, device) {
     const token = rnd(32);
-    this.sql.exec("INSERT INTO sessions(token, user_id) VALUES(?,?)", token, row.id);
+    const d = { ...(device && typeof device === "object" ? device : {}), country: request ? (request.headers.get("cf-ipcountry") || "") : "" };
+    const ip = request ? (request.headers.get("cf-connecting-ip") || "") : "";
+    const t = now();
+    this.sql.exec("INSERT INTO sessions(token, user_id, device, created, last, ip) VALUES(?,?,?,?,?,?)",
+      token, row.id, JSON.stringify(d).slice(0, 400), t, t, ip);
     return json({
       ok: true, token, me: this.userRow(row.id),
       group: { id: GROUP_ID, title: this.env.GROUP_TITLE || "Public group", count: this.count() },
-      last: this.lastId(), users: this.allUsers(), now: Math.floor(Date.now() / 1000),
+      last: this.lastId(row.id), users: this.allUsers(row.id), now: t,
     });
   }
 
@@ -214,7 +406,7 @@ export class Hub extends DurableObject {
     return json(out);
   }
 
-  async opCodeVerify(b) {
+  async opCodeVerify(b, request) {
     const email = String(b.email || "").trim().toLowerCase();
     const code = String(b.code || "").trim();
     if (!EMAIL_RE.test(email) || !/^\d{6}$/.test(code)) return json({ ok: false, error: "CODE_INVALID" }, 400);
@@ -234,18 +426,16 @@ export class Hub extends DurableObject {
       const first = String(b.first_name || "").trim().slice(0, 40);
       const last = String(b.last_name || "").trim().slice(0, 40);
       if (!first) return json({ ok: true, need_signup: true }); // code stays valid for the next call
+      const uname = String(b.username || "").trim();
+      const chk = this.checkUsername(uname, 0);
+      if (!chk.valid) return json({ ok: false, error: "USERNAME_INVALID" }, 400);
+      if (!chk.available) return json({ ok: false, error: "USERNAME_OCCUPIED" }, 400);
       if (this.count() - 1 >= Number(this.env.MAX_USERS || 50)) return json({ ok: false, error: "FULL" }, 403);
-      const name = (first + " " + last).trim();
-      let username = "";
-      for (let i = 0; i < 20; i++) {
-        username = "user" + (100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
-        if (!this.sql.exec("SELECT 1 FROM users WHERE username = ?", username).toArray().length) break;
-      }
-      this.sql.exec("INSERT INTO users(username, salt, hash, created, email, name) VALUES(?,?,?,?,?,?)",
-        username, "", "", now, email, name);
+      this.sql.exec("INSERT INTO users(username, salt, hash, created, email, name, first, last) VALUES(?,?,?,?,?,?,?,?)",
+        uname, "", "", Math.floor(Date.now() / 1000), email, (first + " " + last).trim(), first, last);
       user = this.userByEmail(email);
     }
     this.sql.exec("DELETE FROM codes WHERE email = ?", email);
-    return this.session(user);
+    return this.session(user, request, b.device);
   }
 }

@@ -67,8 +67,39 @@ public class MetagramShim {
         return s.replace("Telegram", "Metagram").replace("\u062A\u0644\u06AF\u0631\u0627\u0645", "\u0645\u062A\u0627\u06AF\u0631\u0627\u0645");
     }
 
+    /** What the app shows where Telegram shows a phone number: the e-mail address (when known), else @username. */
     public static String phoneText(TLRPC.User u) {
-        return u != null && u.username != null ? "@" + u.username : "";
+        if (u == null) {
+            return "";
+        }
+        if (u.phone != null && u.phone.indexOf('@') >= 0) {
+            return u.phone;
+        }
+        return u.username != null && u.username.length() > 0 ? "@" + u.username : "";
+    }
+
+    /** Wording that changes from "phone number" to "email" (works for both the Persian language pack and English). */
+    public static String brand(String key, String s) {
+        if (key != null) {
+            boolean fa = LocaleController.isRTL;
+            switch (key) {
+                case "PrivacyPhone":
+                    return fa ? "\u0627\u06CC\u0645\u06CC\u0644" : "Email";
+                case "PrivacyPhoneTitle":
+                    return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0627\u06CC\u0645\u06CC\u0644 \u0645\u0646 \u0631\u0627 \u0628\u0628\u06CC\u0646\u062F\u061F" : "Who can see my email?";
+                case "PrivacyPhoneTitle2":
+                    return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061F" : "Who can find me by my email?";
+                case "PrivacyPhoneInfo":
+                    return fa ? "\u0627\u06AF\u0631 \u00AB\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u0641\u0642\u0637 \u06A9\u0633\u0627\u0646\u06CC \u06A9\u0647 \u0628\u0627 \u0634\u0645\u0627 \u06AF\u0641\u062A\u06AF\u0648\u06CC \u062E\u0635\u0648\u0635\u06CC \u062F\u0627\u0631\u0646\u062F \u0627\u06CC\u0645\u06CC\u0644 \u0634\u0645\u0627 \u0631\u0627 \u0645\u06CC\u200C\u0628\u06CC\u0646\u0646\u062F." : "With \u201CMy Contacts\u201D only people you already chat with privately can see your email.";
+                case "PrivacyPhoneInfo3":
+                    return fa ? "\u0627\u06AF\u0631 \u00AB\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u06A9\u0633\u06CC \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0634\u0645\u0627 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061B \u0627\u0645\u0627 \u0628\u0627 \u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0647\u0645\u0686\u0646\u0627\u0646 \u067E\u06CC\u062F\u0627 \u0645\u06CC\u200C\u0634\u0648\u06CC\u062F." : "With \u201CMy Contacts\u201D nobody can find you by email, but your username still works.";
+                case "TapToChangePhone":
+                    return fa ? "\u0628\u0631\u0627\u06CC \u062A\u063A\u06CC\u06CC\u0631 \u0627\u06CC\u0645\u06CC\u0644\u060C \u0628\u0632\u0646\u06CC\u062F" : "Tap to change email";
+                default:
+                    break;
+            }
+        }
+        return brand(s);
     }
 
     public static long myId() {
@@ -103,12 +134,32 @@ public class MetagramShim {
         Utilities.globalQueue.postRunnable(() -> {
             try {
                 dispatch(account, req, cb, cbTs);
+            } catch (MetagramApi.ApiException e) {
+                if ("AUTH".equals(e.code)) {
+                    sessionKilled(account);
+                }
+                respond(cb, cbTs, null, err(400, e.code == null ? "METAGRAM_INTERNAL" : e.code));
             } catch (Throwable e) {
                 FileLog.e(e);
                 respond(cb, cbTs, null, err(400, "METAGRAM_INTERNAL"));
             }
         });
         return true;
+    }
+
+    /** The server no longer knows this session (it was ended from another device): sign out here too. */
+    static void sessionKilled(final int account) {
+        if (getToken() == null) {
+            return;
+        }
+        clearSession();
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                MessagesController.getInstance(account).performLogout(0);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
     }
 
     private static void dispatch(int account, TLObject req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
@@ -160,7 +211,7 @@ public class MetagramShim {
             r.state = stateOf(api("state", token, null));
             respond(cb, cbTs, r, null);
         } else if (req instanceof TLRPC.TL_messages_getPeerDialogs) {
-            peerDialogs(token, cb, cbTs);
+            peerDialogs(token, (TLRPC.TL_messages_getPeerDialogs) req, cb, cbTs);
         } else if (req instanceof TLRPC.TL_messages_getHistory) {
             history(token, (TLRPC.TL_messages_getHistory) req, cb, cbTs);
         } else if (req instanceof TLRPC.TL_messages_sendMessage) {
@@ -170,6 +221,17 @@ public class MetagramShim {
         } else if (req instanceof TLRPC.TL_users_getUsers) {
             users(token, (TLRPC.TL_users_getUsers) req, cb, cbTs);
         } else if (req instanceof TLRPC.TL_messages_readHistory) {
+            TLRPC.TL_messages_readHistory rh = (TLRPC.TL_messages_readHistory) req;
+            long rp = peerOf(rh.peer);
+            if (rp >= 0 && rh.max_id > 0) {
+                JSONObject p = new JSONObject();
+                p.put("peer", rp);
+                p.put("max_id", rh.max_id);
+                try {
+                    api("read", token, p);
+                } catch (MetagramApi.ApiException ignore) {
+                }
+            }
             TLRPC.TL_messages_affectedMessages r = new TLRPC.TL_messages_affectedMessages();
             r.pts = MessagesStorage.getInstance(account).getLastPtsValue();
             r.pts_count = 0;
@@ -181,8 +243,62 @@ public class MetagramShim {
                 || req instanceof TLRPC.TL_messages_setTyping) {
             respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
         } else if (req instanceof TLRPC.TL_contacts_getContacts) {
-            TLRPC.TL_contacts_contacts r = new TLRPC.TL_contacts_contacts();
-            respond(cb, cbTs, r, null);
+            contacts(token, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_users_getFullUser) {
+            fullUser(token, (TLRPC.TL_users_getFullUser) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_contacts_search) {
+            search(token, ((TLRPC.TL_contacts_search) req).q, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_contacts_resolveUsername) {
+            resolve(token, ((TLRPC.TL_contacts_resolveUsername) req).username, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_getPeerSettings) {
+            TLRPC.TL_messages_peerSettings ps = new TLRPC.TL_messages_peerSettings();
+            ps.settings = new TLRPC.TL_peerSettings();
+            respond(cb, cbTs, ps, null);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.updateProfile) {
+            org.telegram.tgnet.tl.TL_account.updateProfile up = (org.telegram.tgnet.tl.TL_account.updateProfile) req;
+            JSONObject p = new JSONObject();
+            if ((up.flags & 1) != 0) {
+                p.put("first", up.first_name == null ? "" : up.first_name);
+            }
+            if ((up.flags & 2) != 0) {
+                p.put("last", up.last_name == null ? "" : up.last_name);
+            }
+            if ((up.flags & 4) != 0) {
+                p.put("bio", up.about == null ? "" : up.about);
+            }
+            JSONObject r = api("profile_set", token, p);
+            respond(cb, cbTs, mkUserJson(r.getJSONObject("me"), myId()), null);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.checkUsername) {
+            JSONObject p = new JSONObject();
+            p.put("username", ((org.telegram.tgnet.tl.TL_account.checkUsername) req).username);
+            JSONObject r = api("username_check", token, p);
+            if (!r.optBoolean("valid")) {
+                respond(cb, cbTs, null, err(400, "USERNAME_INVALID"));
+            } else {
+                respond(cb, cbTs, r.optBoolean("available") ? new TLRPC.TL_boolTrue() : new TLRPC.TL_boolFalse(), null);
+            }
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.updateUsername) {
+            JSONObject p = new JSONObject();
+            String un = ((org.telegram.tgnet.tl.TL_account.updateUsername) req).username;
+            p.put("username", un == null ? "" : un);
+            JSONObject r = api("username_set", token, p);
+            JSONObject me = r.getJSONObject("me");
+            saveSession(token, me.optLong("id"), me.optString("username"));
+            respond(cb, cbTs, mkUserJson(me, myId()), null);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.getPrivacy) {
+            privacyGet(token, ((org.telegram.tgnet.tl.TL_account.getPrivacy) req).key, cb, cbTs);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.setPrivacy) {
+            privacySet(token, (org.telegram.tgnet.tl.TL_account.setPrivacy) req, cb, cbTs);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.getAuthorizations) {
+            authorizations(token, cb, cbTs);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.resetAuthorization) {
+            JSONObject p = new JSONObject();
+            p.put("id", ((org.telegram.tgnet.tl.TL_account.resetAuthorization) req).hash);
+            api("kill", token, p);
+            respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
+        } else if (req instanceof TLRPC.TL_auth_resetAuthorizations) {
+            api("kill_others", token, null);
+            respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
         } else {
             soon(req);
             respond(cb, cbTs, null, err(400, SOON_TEXT));
@@ -228,47 +344,85 @@ public class MetagramShim {
     private static void dialogs(String token, TLRPC.TL_messages_getDialogs req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
         TLRPC.TL_messages_dialogs res = new TLRPC.TL_messages_dialogs();
         if (req.folder_id == 0 && req.offset_id == 0 && req.offset_date == 0) {
-            fillDialog(token, res.dialogs, res.messages, res.chats, res.users);
+            fillDialogs(token, null, res.dialogs, res.messages, res.chats, res.users);
         }
         res.count = res.dialogs.size();
         respond(cb, cbTs, res, null);
     }
 
-    private static void peerDialogs(String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+    private static void peerDialogs(String token, TLRPC.TL_messages_getPeerDialogs req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
         TLRPC.TL_messages_peerDialogs res = new TLRPC.TL_messages_peerDialogs();
-        fillDialog(token, res.dialogs, res.messages, res.chats, res.users);
+        java.util.HashSet<Long> wanted = new java.util.HashSet<>();
+        for (TLRPC.InputDialogPeer idp : req.peers) {
+            if (idp instanceof TLRPC.TL_inputDialogPeer) {
+                long pp = peerOf(((TLRPC.TL_inputDialogPeer) idp).peer);
+                if (pp >= 0) {
+                    wanted.add(pp);
+                }
+            }
+        }
+        fillDialogs(token, wanted.isEmpty() ? null : wanted, res.dialogs, res.messages, res.chats, res.users);
         res.state = stateOf(api("state", token, null));
         respond(cb, cbTs, res, null);
     }
 
-    private static void fillDialog(String token, ArrayList<TLRPC.Dialog> dialogs, ArrayList<TLRPC.Message> messages,
-                                   ArrayList<TLRPC.Chat> chats, ArrayList<TLRPC.User> users) throws Exception {
-        JSONObject p = new JSONObject();
-        p.put("limit", 1);
-        JSONObject r = api("history", token, p);
-        JSONArray ms = r.optJSONArray("messages");
+    private static void fillDialogs(String token, java.util.Set<Long> wanted, ArrayList<TLRPC.Dialog> dialogs, ArrayList<TLRPC.Message> messages,
+                                    ArrayList<TLRPC.Chat> chats, ArrayList<TLRPC.User> users) throws Exception {
+        JSONObject r = api("dialogs", token, null);
         addPeople(users, chats, r);
-        if (ms == null || ms.length() == 0) {
+        JSONArray ds = r.optJSONArray("dialogs");
+        long me = myId();
+        if (ds == null) {
             return;
         }
-        TLRPC.Message m = mkMessage(ms.getJSONObject(0), myId(), false);
-        messages.add(m);
-        TLRPC.TL_dialog d = new TLRPC.TL_dialog();
-        d.peer = chatPeer();
-        d.id = -MetagramConfig.GROUP_ID;
-        d.top_message = m.id;
-        d.read_inbox_max_id = m.id;
-        d.read_outbox_max_id = m.id;
-        d.unread_count = 0;
-        d.last_message_date = m.date;
-        d.notify_settings = new TLRPC.TL_peerNotifySettings();
-        dialogs.add(d);
+        for (int i = 0; i < ds.length(); i++) {
+            JSONObject dj = ds.getJSONObject(i);
+            long p = dj.optLong("p");
+            if (wanted != null && !wanted.contains(p)) {
+                continue;
+            }
+            TLRPC.Message m = mkMessage(dj.getJSONObject("m"), me, false);
+            messages.add(m);
+            TLRPC.TL_dialog d = new TLRPC.TL_dialog();
+            if (p == 0) {
+                d.peer = chatPeer();
+                d.id = -MetagramConfig.GROUP_ID;
+            } else {
+                TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+                pu.user_id = p;
+                d.peer = pu;
+                d.id = p;
+            }
+            d.top_message = m.id;
+            d.read_inbox_max_id = dj.optInt("read_in");
+            d.read_outbox_max_id = dj.optInt("read_out");
+            d.unread_count = dj.optInt("unread");
+            d.last_message_date = m.date;
+            d.notify_settings = new TLRPC.TL_peerNotifySettings();
+            dialogs.add(d);
+        }
+    }
+
+    /** 0 = the public group, otherwise the user id (own id = saved messages), -1 = not supported. */
+    private static long peerOf(TLRPC.InputPeer p) {
+        if (p instanceof TLRPC.TL_inputPeerChat && p.chat_id == MetagramConfig.GROUP_ID) {
+            return 0;
+        }
+        if (p instanceof TLRPC.TL_inputPeerUser) {
+            return p.user_id;
+        }
+        if (p instanceof TLRPC.TL_inputPeerSelf) {
+            return myId();
+        }
+        return -1;
     }
 
     private static void history(String token, TLRPC.TL_messages_getHistory req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
         TLRPC.TL_messages_messages res = new TLRPC.TL_messages_messages();
-        if (req.peer instanceof TLRPC.TL_inputPeerChat && req.peer.chat_id == MetagramConfig.GROUP_ID) {
+        long hp = peerOf(req.peer);
+        if (hp >= 0) {
             JSONObject p = new JSONObject();
+            p.put("peer", hp);
             int before = req.offset_id;
             if (req.add_offset < 0 && before > 0) {
                 before = before - req.add_offset + 1;
@@ -290,12 +444,14 @@ public class MetagramShim {
     }
 
     private static void send(String token, TLRPC.TL_messages_sendMessage req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
-        if (!(req.peer instanceof TLRPC.TL_inputPeerChat) || req.peer.chat_id != MetagramConfig.GROUP_ID) {
+        long sp = peerOf(req.peer);
+        if (sp < 0) {
             soon(req);
             respond(cb, cbTs, null, err(400, SOON_TEXT));
             return;
         }
         JSONObject p = new JSONObject();
+        p.put("peer", sp);
         p.put("text", req.message);
         p.put("rid", String.valueOf(req.random_id));
         JSONObject r = api("send", token, p);
@@ -308,7 +464,8 @@ public class MetagramShim {
         org.telegram.tgnet.tl.TL_update.TL_updateNewMessage unm = new org.telegram.tgnet.tl.TL_update.TL_updateNewMessage();
         unm.message = m;
         unm.pts = m.id;
-        unm.pts_count = 1;
+        // ids are shared with other people's private chats, so count the gap since the last message this user can see
+        unm.pts_count = Math.max(1, m.id - r.optInt("prev", m.id - 1));
         TLRPC.TL_updates u = new TLRPC.TL_updates();
         u.updates.add(uid);
         u.updates.add(unm);
@@ -369,6 +526,170 @@ public class MetagramShim {
         respond(cb, cbTs, v, null);
     }
 
+    private static void contacts(String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject r = api("state", token, null);
+        TLRPC.TL_contacts_contacts res = new TLRPC.TL_contacts_contacts();
+        long me = myId();
+        JSONArray us = r.optJSONArray("users");
+        if (us != null) {
+            for (int i = 0; i < us.length(); i++) {
+                JSONObject u = us.getJSONObject(i);
+                long id = u.optLong("id");
+                if (id == me || id == SYSTEM_USER_ID) {
+                    continue;
+                }
+                TLRPC.TL_contact c = new TLRPC.TL_contact();
+                c.user_id = id;
+                c.mutual = true;
+                res.contacts.add(c);
+                res.users.add(mkUserJson(u, me));
+            }
+        }
+        res.saved_count = 0;
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void fullUser(String token, TLRPC.TL_users_getFullUser req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long id = req.id instanceof TLRPC.TL_inputUserSelf ? myId() : req.id.user_id;
+        JSONObject p = new JSONObject();
+        p.put("id", id);
+        JSONObject r = api("user", token, p);
+        JSONObject uj = r.getJSONObject("user");
+        TLRPC.TL_users_userFull res = new TLRPC.TL_users_userFull();
+        TLRPC.TL_userFull f = new TLRPC.TL_userFull();
+        f.id = id;
+        f.about = uj.optString("bio", "");
+        if (f.about.length() > 0) {
+            f.flags |= 2;
+        }
+        f.settings = new TLRPC.TL_peerSettings();
+        f.notify_settings = new TLRPC.TL_peerNotifySettings();
+        res.full_user = f;
+        res.users.add(mkUserJson(uj, myId()));
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void search(String token, String q, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("q", q == null ? "" : q);
+        JSONObject r = api("find", token, p);
+        TLRPC.TL_contacts_found res = new TLRPC.TL_contacts_found();
+        JSONArray us = r.optJSONArray("users");
+        long me = myId();
+        if (us != null) {
+            for (int i = 0; i < us.length(); i++) {
+                JSONObject u = us.getJSONObject(i);
+                TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+                pu.user_id = u.optLong("id");
+                res.results.add(pu);
+                res.users.add(mkUserJson(u, me));
+            }
+        }
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void resolve(String token, String username, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("username", username == null ? "" : username);
+        JSONObject r = api("resolve", token, p);
+        JSONObject uj = r.getJSONObject("user");
+        TLRPC.TL_contacts_resolvedPeer res = new TLRPC.TL_contacts_resolvedPeer();
+        TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+        pu.user_id = uj.optLong("id");
+        res.peer = pu;
+        res.users.add(mkUserJson(uj, myId()));
+        respond(cb, cbTs, res, null);
+    }
+
+    // privacy: only the phone-number settings exist (they now mean "email"); 1 = everybody, 2 = my contacts, 0 = nobody
+    private static TLRPC.PrivacyRule ruleFor(int v) {
+        if (v == 0) {
+            return new TLRPC.TL_privacyValueDisallowAll();
+        }
+        return v == 2 ? new TLRPC.TL_privacyValueAllowContacts() : new TLRPC.TL_privacyValueAllowAll();
+    }
+
+    private static void privacyGet(String token, TLRPC.InputPrivacyKey key, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        org.telegram.tgnet.tl.TL_account.privacyRules res = new org.telegram.tgnet.tl.TL_account.privacyRules();
+        int v = 1;
+        if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber || key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone) {
+            JSONObject r = api("privacy_get", token, null);
+            v = key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber ? r.optInt("see", 0) : r.optInt("find", 1);
+        }
+        res.rules.add(ruleFor(v));
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void privacySet(String token, org.telegram.tgnet.tl.TL_account.setPrivacy req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        boolean see = req.key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber;
+        boolean find = req.key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone;
+        if (!see && !find) {
+            soon(req);
+            respond(cb, cbTs, null, err(400, SOON_TEXT));
+            return;
+        }
+        int v = 1;
+        for (TLRPC.InputPrivacyRule rule : req.rules) {
+            if (rule instanceof TLRPC.TL_inputPrivacyValueDisallowAll) {
+                v = 0;
+            } else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowContacts) {
+                v = 2;
+            } else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowAll) {
+                v = 1;
+            }
+        }
+        JSONObject p = new JSONObject();
+        p.put(see ? "see" : "find", v);
+        api("privacy_set", token, p);
+        org.telegram.tgnet.tl.TL_account.privacyRules res = new org.telegram.tgnet.tl.TL_account.privacyRules();
+        res.rules.add(ruleFor(v));
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void authorizations(String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject r = api("sessions", token, null);
+        org.telegram.tgnet.tl.TL_account.authorizations res = new org.telegram.tgnet.tl.TL_account.authorizations();
+        res.authorization_ttl_days = 365;
+        JSONArray ss = r.optJSONArray("sessions");
+        if (ss != null) {
+            ArrayList<TLRPC.TL_authorization> list = new ArrayList<>();
+            for (int i = 0; i < ss.length(); i++) {
+                JSONObject sj = ss.getJSONObject(i);
+                TLRPC.TL_authorization a = new TLRPC.TL_authorization();
+                a.current = sj.optBoolean("current");
+                a.official_app = true;
+                a.flags = (a.current ? 1 : 0) | 2;
+                a.hash = a.current ? 0 : sj.optLong("id");
+                if (a.current) {
+                    a.hash = 0;
+                }
+                String model = sj.optString("model", "");
+                a.device_model = model.length() > 0 ? model : "Metagram";
+                a.platform = sj.optString("platform", "Android");
+                a.system_version = sj.optString("system", "");
+                a.api_id = 0;
+                a.app_name = "Metagram";
+                a.app_version = sj.optString("app", "");
+                a.date_created = sj.optInt("created");
+                a.date_active = sj.optInt("last");
+                a.ip = sj.optString("ip", "");
+                a.country = sj.optString("country", "");
+                a.region = "";
+                if (a.current) {
+                    list.add(0, a);
+                } else {
+                    list.add(a);
+                }
+                if (!a.current) {
+                    // the app identifies a session by hash; the server id is used for it
+                    a.hash = sj.optLong("id");
+                }
+            }
+            res.authorizations.addAll(list);
+        }
+        respond(cb, cbTs, res, null);
+    }
+
     // ---------------------------------------------------------------- builders
 
     private static TLRPC.Peer chatPeer() {
@@ -394,6 +715,45 @@ public class MetagramShim {
         return u;
     }
 
+    /** Builds a Telegram user from the server's JSON (first/last name, username, optional email shown where a phone number would be). */
+    public static TLRPC.User mkUserJson(JSONObject j, long me) {
+        long id = j.optLong("id");
+        boolean self = id == me;
+        String uname = j.optString("username", "");
+        String first = j.optString("first", j.optString("name", ""));
+        String last = j.optString("last", "");
+        String email = j.optString("email", "");
+        TLRPC.TL_user u = new TLRPC.TL_user();
+        u.id = id;
+        u.access_hash = id;
+        boolean system = id == SYSTEM_USER_ID;
+        u.first_name = system ? MetagramConfig.APP_NAME : (first.length() > 0 ? first : (uname.length() > 0 ? uname : "?"));
+        u.last_name = (!system && last.length() > 0) ? last : null;
+        u.username = (!system && uname.length() > 0) ? uname : null;
+        u.phone = email.length() > 0 ? email : null;
+        u.self = self;
+        u.contact = !self && !system;
+        u.photo = new TLRPC.TL_userProfilePhotoEmpty();
+        u.status = new TLRPC.TL_userStatusRecently();
+        u.flags = 1 | 2 | 32 | 64;
+        if (u.last_name != null) {
+            u.flags |= 4;
+        }
+        if (u.username != null) {
+            u.flags |= 8;
+        }
+        if (u.phone != null) {
+            u.flags |= 16;
+        }
+        if (self) {
+            u.flags |= 1024;
+        }
+        if (u.contact) {
+            u.flags |= 2048;
+        }
+        return u;
+    }
+
     public static TLRPC.Chat mkChat(String title, int count) {
         TLRPC.TL_chat c = new TLRPC.TL_chat();
         c.id = MetagramConfig.GROUP_ID;
@@ -416,13 +776,23 @@ public class MetagramShim {
         TLRPC.TL_peerUser fp = new TLRPC.TL_peerUser();
         fp.user_id = from;
         m.from_id = fp;
-        m.peer_id = chatPeer();
+        long toPeer = j.optLong("p", 0);
+        long dialog;
+        if (toPeer == 0) {
+            m.peer_id = chatPeer();
+            dialog = -MetagramConfig.GROUP_ID;
+        } else {
+            TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+            pu.user_id = from == me ? toPeer : from;
+            m.peer_id = pu;
+            dialog = pu.user_id;
+        }
         m.date = j.getInt("date");
         m.message = j.optString("text", "");
         m.out = from == me;
         m.media = new TLRPC.TL_messageMediaEmpty();
         m.flags = 256 | 512;
-        m.dialog_id = -MetagramConfig.GROUP_ID;
+        m.dialog_id = dialog;
         m.unread = incomingUnread && !m.out;
         return m;
     }
@@ -434,8 +804,7 @@ public class MetagramShim {
             for (int i = 0; i < us.length(); i++) {
                 JSONObject u = us.optJSONObject(i);
                 if (u != null) {
-                    long id = u.optLong("id");
-                    users.add(mkUser(id, u.optString("username"), u.optString("name"), id == me));
+                    users.add(mkUserJson(u, me));
                 }
             }
         }
@@ -539,6 +908,10 @@ public class MetagramShim {
                         Thread.sleep(800);
                     }
                 } catch (MetagramApi.ApiException e) {
+                    if ("AUTH".equals(e.code)) {
+                        sessionKilled(pollAccount);
+                        break;
+                    }
                     failures++;
                     sleepQuiet(Math.min(30000, 3000 * failures));
                 } catch (Throwable e) {
@@ -564,6 +937,21 @@ public class MetagramShim {
     public static final boolean EMAIL_LOGIN = true;
 
     private static final java.util.HashMap<String, String> pendingCodes = new java.util.HashMap<>();
+
+    /** The username typed on the sign-up screen (the official sign-up request has no field for it). */
+    public static volatile String pendingUsername = "";
+
+    private static JSONObject deviceInfo() {
+        JSONObject d = new JSONObject();
+        try {
+            d.put("model", (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).trim());
+            d.put("platform", "Android");
+            d.put("system", "Android " + android.os.Build.VERSION.RELEASE);
+            d.put("app", "Metagram " + BuildVars.BUILD_VERSION_STRING);
+        } catch (Throwable ignore) {
+        }
+        return d;
+    }
 
     public static boolean isEmail(String s) {
         return s != null && s.indexOf('@') >= 0;
@@ -608,6 +996,10 @@ public class MetagramShim {
                 return fa ? "\u0627\u0631\u0633\u0627\u0644 \u0627\u06CC\u0645\u06CC\u0644 \u0631\u0648\u06CC \u0633\u0631\u0648\u0631 \u0647\u0646\u0648\u0632 \u062A\u0646\u0638\u06CC\u0645 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A." : "Email sending is not set up on the server yet.";
             case "MAIL_FAILED":
                 return fa ? "\u0627\u06CC\u0645\u06CC\u0644 \u0641\u0631\u0633\u062A\u0627\u062F\u0647 \u0646\u0634\u062F. \u06A9\u0645\u06CC \u0628\u0639\u062F \u062F\u0648\u0628\u0627\u0631\u0647 \u0627\u0645\u062A\u062D\u0627\u0646 \u06A9\u0646\u06CC\u062F." : "The email could not be sent. Try again shortly.";
+            case "USERNAME_INVALID":
+                return fa ? "\u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A. \u06F5 \u062A\u0627 \u06F3\u06F2 \u062D\u0631\u0641 \u0627\u0646\u06AF\u0644\u06CC\u0633\u06CC\u060C \u0639\u062F\u062F \u06CC\u0627 _ \u0648 \u0628\u0627 \u062D\u0631\u0641 \u0634\u0631\u0648\u0639 \u0634\u0648\u062F." : "Invalid username. Use 5-32 letters, digits or _, starting with a letter.";
+            case "USERNAME_OCCUPIED":
+                return fa ? "\u0627\u06CC\u0646 \u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0642\u0628\u0644\u0627\u064B \u06AF\u0631\u0641\u062A\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A." : "This username is already taken.";
             case "NETWORK":
                 return fa ? "\u0627\u062A\u0635\u0627\u0644 \u0628\u0647 \u0633\u0631\u0648\u0631 \u0628\u0631\u0642\u0631\u0627\u0631 \u0646\u0634\u062F. \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u06CC\u0627 \u0641\u06CC\u0644\u062A\u0631\u0634\u06A9\u0646 \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F." : "Could not reach the server. Check your internet or VPN.";
             default:
@@ -648,7 +1040,9 @@ public class MetagramShim {
             if (first != null && first.length() > 0) {
                 b.put("first_name", first);
                 b.put("last_name", last == null ? "" : last);
+                b.put("username", pendingUsername == null ? "" : pendingUsername.trim());
             }
+            b.put("device", deviceInfo());
             JSONObject r = MetagramApi.call(b);
             if (r.optBoolean("need_signup", false)) {
                 synchronized (pendingCodes) {
@@ -663,7 +1057,7 @@ public class MetagramShim {
             JSONObject me = r.getJSONObject("me");
             saveSession(r.getString("token"), me.optLong("id"), me.optString("username"));
             TLRPC.TL_auth_authorization a = new TLRPC.TL_auth_authorization();
-            a.user = mkUser(me.optLong("id"), me.optString("username"), me.optString("name"), true);
+            a.user = mkUserJson(me, me.optLong("id"));
             respond(cb, cbTs, a, null);
         } catch (MetagramApi.ApiException e) {
             String t;

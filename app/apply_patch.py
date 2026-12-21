@@ -282,7 +282,7 @@ print("OK logo / icons")
 replace_once(os.path.join(SRC, "messenger/LocaleController.java"),
     "private String getStringV2(String key, @StringRes int stringRes, String fallback) {",
     "private String getStringV2(String key, @StringRes int stringRes, String fallback) {\n"
-    "        return MetagramShim.brand(getStringV2Raw(key, stringRes, fallback));\n"
+    "        return MetagramShim.brand(key, getStringV2Raw(key, stringRes, fallback));\n"
     "    }\n\n"
     "    @Nullable\n"
     "    private String getStringV2Raw(String key, @StringRes int stringRes, String fallback) {",
@@ -303,6 +303,74 @@ for d in glob.glob(os.path.join(here, "res/drawable-nodpi")):
     for f in os.listdir(d):
         shutil.copy(os.path.join(d, f), os.path.join(dest, f))
 print("OK wordmark drawables")
+
+# 6d) sign-up: the user picks a username (the official screen only asks for first / last name)
+LA = os.path.join(SRC, "ui/LoginActivity.java")
+replace_once(LA,
+    "        private EditTextBoldCursor lastNameField;\n        private BackupImageView avatarImage;",
+    "        private EditTextBoldCursor lastNameField;\n        private EditTextBoldCursor usernameField;\n        private OutlineTextContainerView usernameOutlineView;\n        private BackupImageView avatarImage;",
+    "sign-up username fields")
+replace_once(LA,
+    "            buildEditTextLayout(AndroidUtilities.isSmallScreen());\n\n            wrongNumber = new TextView(context);\n            wrongNumber.setText(getString(\"CancelRegistration\", R.string.CancelRegistration));",
+    """            buildEditTextLayout(AndroidUtilities.isSmallScreen());
+
+            usernameOutlineView = new OutlineTextContainerView(context);
+            usernameOutlineView.setText(LocaleController.isRTL ? "\\u0646\\u0627\\u0645 \\u06A9\\u0627\\u0631\\u0628\\u0631\\u06CC (\\u0627\\u0646\\u06AF\\u0644\\u06CC\\u0633\\u06CC)" : "Username");
+            usernameField = new EditTextBoldCursor(context);
+            usernameField.setCursorSize(AndroidUtilities.dp(20));
+            usernameField.setCursorWidth(1.5f);
+            usernameField.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            usernameField.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
+            usernameField.setMaxLines(1);
+            usernameField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            usernameField.setTextDirection(View.TEXT_DIRECTION_LTR);
+            usernameField.setOnFocusChangeListener((v, hasFocus) -> usernameOutlineView.animateSelection(hasFocus ? 1f : 0f));
+            usernameField.setBackground(null);
+            usernameField.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16));
+            usernameField.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
+            usernameField.setCursorColor(Theme.getColor(Theme.key_windowBackgroundWhiteInputFieldActivated));
+            usernameOutlineView.attachEditText(usernameField);
+            usernameOutlineView.addView(usernameField, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
+            addView(usernameOutlineView, indexOfChild(editTextContainer) + 1, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 8, 12, 8, 0));
+            lastNameField.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            lastNameField.setOnEditorActionListener((textView, i, keyEvent) -> {
+                if (i == EditorInfo.IME_ACTION_NEXT || i == EditorInfo.IME_ACTION_DONE) {
+                    usernameField.requestFocus();
+                    return true;
+                }
+                return false;
+            });
+            usernameField.setOnEditorActionListener((textView, i, keyEvent) -> {
+                if (i == EditorInfo.IME_ACTION_DONE || i == EditorInfo.IME_ACTION_NEXT) {
+                    onNextPressed(null);
+                    return true;
+                }
+                return false;
+            });
+
+            wrongNumber = new TextView(context);
+            wrongNumber.setText(getString("CancelRegistration", R.string.CancelRegistration));""",
+    "sign-up username field")
+replace_once(LA,
+    "            firstNameField.setText(\"\");\n            lastNameField.setText(\"\");\n            requestPhone = params.getString(\"phoneFormated\");",
+    "            firstNameField.setText(\"\");\n            lastNameField.setText(\"\");\n            usernameField.setText(\"\");\n            requestPhone = params.getString(\"phoneFormated\");",
+    "sign-up username reset")
+replace_once(LA,
+    "            if (firstNameField.length() == 0) {\n                onFieldError(firstNameOutlineView, true);\n                return;\n            }\n            nextPressed = true;\n\n            final TLMethod<TLRPC.auth_Authorization> request;",
+    """            if (firstNameField.length() == 0) {
+                onFieldError(firstNameOutlineView, true);
+                return;
+            }
+            if (!usernameField.getText().toString().trim().matches("^[A-Za-z][A-Za-z0-9_]{4,31}$")) {
+                onFieldError(usernameOutlineView, true);
+                needShowAlert(getString(R.string.AppName), org.telegram.messenger.MetagramShim.loginErrorText("USERNAME_INVALID"));
+                return;
+            }
+            org.telegram.messenger.MetagramShim.pendingUsername = usernameField.getText().toString().trim();
+            nextPressed = true;
+
+            final TLMethod<TLRPC.auth_Authorization> request;""",
+    "sign-up username validation")
 
 # 7) smaller + faster build: phones only (arm)
 ab = os.path.join(tg, "TMessagesProj_App/build.gradle")
