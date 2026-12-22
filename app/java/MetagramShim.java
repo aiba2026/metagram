@@ -25,13 +25,42 @@ public class MetagramShim {
     public static final long SYSTEM_USER_ID = 1000;
 
     private static final Pattern LOUD = Pattern.compile(
-            "^TL_(messages|channels|contacts|account)_(create|edit|delete|forward|sendMedia|sendMultiMedia|sendInlineBotResult|sendReaction|sendVote|invite|join|leave|add|block|unblock|import|updateProfile|updateUsername|checkUsername|setPrivacy|changePhone|sendChangePhone|report|togglePeerTranslations|startBot)");
+            "^TL_(messages|channels|contacts|account)_(create|edit|delete|forward|sendMedia|sendMultiMedia|sendInlineBotResult|sendReaction|sendVote|invite|join|leave|add|block|unblock|import|updateProfile|updateUsername|checkUsername|setPrivacy|report|togglePeerTranslations|startBot)");
 
     private static long lastSoonToast;
-    private static Thread pollThread;
-    private static volatile boolean pollRun;
-    private static volatile int pollAccount;
-    private static volatile int localSeen;
+
+    /** Everything below works on "the current account": the one whose request is being handled on this thread. */
+    private static final ThreadLocal<Integer> CUR = new ThreadLocal<>();
+
+    private static int cur() {
+        Integer a = CUR.get();
+        return a == null ? 0 : a;
+    }
+
+    private static String k(String name) {
+        int a = cur();
+        return a == 0 ? name : name + "_" + a;
+    }
+
+    /** Live-update state of one signed-in account. */
+    private static class Poll {
+        Thread thread;
+        volatile boolean run;
+        volatile int localSeen;
+        int ev = -1;
+        int eph = -1;
+        final java.util.HashSet<Long> online = new java.util.HashSet<>();
+        boolean onlineKnown;
+    }
+
+    private static final Poll[] POLLS = new Poll[8];
+
+    private static synchronized Poll poll(int account) {
+        if (POLLS[account] == null) {
+            POLLS[account] = new Poll();
+        }
+        return POLLS[account];
+    }
 
     // ---------------------------------------------------------------- storage
 
@@ -40,16 +69,16 @@ public class MetagramShim {
     }
 
     public static String getToken() {
-        return prefs().getString("token", null);
+        return prefs().getString(k("token"), null);
     }
 
     public static void saveSession(String token, long userId, String username) {
-        prefs().edit().putString("token", token).putLong("uid", userId).putString("uname", username).apply();
+        prefs().edit().putString(k("token"), token).putLong(k("uid"), userId).putString(k("uname"), username).apply();
     }
 
     public static void clearSession() {
-        pollRun = false;
-        prefs().edit().clear().apply();
+        poll(cur()).run = false;
+        prefs().edit().remove(k("token")).remove(k("uid")).remove(k("uname")).apply();
     }
 
     /** Shows our name wherever the app (or a downloaded language pack) says Telegram. Links are left alone. */
@@ -89,10 +118,16 @@ public class MetagramShim {
                     return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0627\u06CC\u0645\u06CC\u0644 \u0645\u0646 \u0631\u0627 \u0628\u0628\u06CC\u0646\u062F\u061F" : "Who can see my email?";
                 case "PrivacyPhoneTitle2":
                     return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061F" : "Who can find me by my email?";
-                case "PrivacyPhoneInfo":
-                    return fa ? "\u0627\u06AF\u0631 \u00AB\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u0641\u0642\u0637 \u06A9\u0633\u0627\u0646\u06CC \u06A9\u0647 \u0628\u0627 \u0634\u0645\u0627 \u06AF\u0641\u062A\u06AF\u0648\u06CC \u062E\u0635\u0648\u0635\u06CC \u062F\u0627\u0631\u0646\u062F \u0627\u06CC\u0645\u06CC\u0644 \u0634\u0645\u0627 \u0631\u0627 \u0645\u06CC\u200C\u0628\u06CC\u0646\u0646\u062F." : "With \u201CMy Contacts\u201D only people you already chat with privately can see your email.";
                 case "PrivacyPhoneInfo3":
                     return fa ? "\u0627\u06AF\u0631 \u00AB\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u06A9\u0633\u06CC \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0634\u0645\u0627 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061B \u0627\u0645\u0627 \u0628\u0627 \u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0647\u0645\u0686\u0646\u0627\u0646 \u067E\u06CC\u062F\u0627 \u0645\u06CC\u200C\u0634\u0648\u06CC\u062F." : "With \u201CMy Contacts\u201D nobody can find you by email, but your username still works.";
+                case "MainTabsContacts":
+                    return fa ? "\u0622\u0646\u0644\u0627\u06CC\u0646" : "Online";
+                case "WhoCanCallMe":
+                    return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0631\u0627 \u062F\u0631 \u062A\u0628 \u0627\u0641\u0631\u0627\u062F \u0622\u0646\u0644\u0627\u06CC\u0646 \u0628\u0628\u06CC\u0646\u062F\u061F" : "Who can see me in the online people tab?";
+                case "WhoCanCallMeInfo":
+                    return fa ? "\u0627\u06AF\u0631 \u00AB\u0647\u06CC\u0686\u200C\u06A9\u0633\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u0648\u0642\u062A\u06CC \u0622\u0646\u0644\u0627\u06CC\u0646 \u0647\u0633\u062A\u06CC\u062F \u062F\u0631 \u062A\u0628 \u00AB\u0622\u0646\u0644\u0627\u06CC\u0646\u00BB \u062F\u06CC\u062F\u0647 \u0646\u0645\u06CC\u200C\u0634\u0648\u06CC\u062F." : "With \u201CNobody\u201D you will not be listed in the Online tab while you are online.";
+                case "PrivacyPhoneInfo":
+                    return fa ? "\u0627\u06AF\u0631 \u00AB\u0647\u0645\u0647\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u0647\u0645\u0647 \u0627\u06CC\u0645\u06CC\u0644 \u0634\u0645\u0627 \u0631\u0627 \u0645\u06CC\u200C\u0628\u06CC\u0646\u0646\u062F\u061B \u0628\u0627 \u00AB\u0647\u06CC\u0686\u200C\u06A9\u0633\u00BB \u0641\u0642\u0637 \u062E\u0648\u062F\u062A\u0627\u0646 \u0645\u06CC\u200C\u0628\u06CC\u0646\u06CC\u062F." : "With \u201CEverybody\u201D anyone can see your email; with \u201CNobody\u201D only you can.";
                 case "TapToChangePhone":
                     return fa ? "\u0628\u0631\u0627\u06CC \u062A\u063A\u06CC\u06CC\u0631 \u0627\u06CC\u0645\u06CC\u0644\u060C \u0628\u0632\u0646\u06CC\u062F" : "Tap to change email";
                 default:
@@ -102,8 +137,12 @@ public class MetagramShim {
         return brand(s);
     }
 
+    public static String onlineTabLabel() {
+        return LocaleController.isRTL ? "\u0646\u0645\u0627\u06CC\u0634 \u062F\u0631 \u062A\u0628 \u0627\u0641\u0631\u0627\u062F \u0622\u0646\u0644\u0627\u06CC\u0646" : "Show in online people tab";
+    }
+
     public static long myId() {
-        return prefs().getLong("uid", 0);
+        return prefs().getLong(k("uid"), 0);
     }
 
     // ---------------------------------------------------------------- entry point
@@ -132,6 +171,7 @@ public class MetagramShim {
             return false; // let the normal Telegram connection answer this one
         }
         Utilities.globalQueue.postRunnable(() -> {
+            CUR.set(account);
             try {
                 dispatch(account, req, cb, cbTs);
             } catch (MetagramApi.ApiException e) {
@@ -149,6 +189,7 @@ public class MetagramShim {
 
     /** The server no longer knows this session (it was ended from another device): sign out here too. */
     static void sessionKilled(final int account) {
+        CUR.set(account);
         if (getToken() == null) {
             return;
         }
@@ -239,9 +280,55 @@ public class MetagramShim {
         } else if (req instanceof TLRPC.TL_auth_logOut) {
             clearSession();
             respond(cb, cbTs, new TLRPC.TL_auth_loggedOut(), null);
-        } else if (req instanceof org.telegram.tgnet.tl.TL_account.updateStatus
-                || req instanceof TLRPC.TL_messages_setTyping) {
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.updateStatus) {
             respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
+        } else if (req instanceof TLRPC.TL_messages_setTyping) {
+            TLRPC.TL_messages_setTyping st = (TLRPC.TL_messages_setTyping) req;
+            long tp = peerOf(st.peer);
+            if (tp >= 0 && st.action instanceof TLRPC.TL_sendMessageTypingAction) {
+                JSONObject p = new JSONObject();
+                p.put("peer", tp);
+                p.put("fg", 1);
+                try {
+                    api("typing", token, p);
+                } catch (MetagramApi.ApiException ignore) {
+                }
+            }
+            respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
+        } else if (req instanceof TLRPC.TL_messages_editMessage) {
+            editMessage(token, (TLRPC.TL_messages_editMessage) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_deleteMessages) {
+            TLRPC.TL_messages_deleteMessages dm = (TLRPC.TL_messages_deleteMessages) req;
+            JSONObject p = new JSONObject();
+            JSONArray ids = new JSONArray();
+            for (Integer i : dm.id) {
+                ids.put(i.intValue());
+            }
+            p.put("ids", ids);
+            p.put("revoke", dm.revoke);
+            api("delete", token, p);
+            TLRPC.TL_messages_affectedMessages am = new TLRPC.TL_messages_affectedMessages();
+            am.pts = MessagesStorage.getInstance(account).getLastPtsValue();
+            am.pts_count = 0;
+            respond(cb, cbTs, am, null);
+        } else if (req instanceof TLRPC.TL_messages_forwardMessages) {
+            forwardMessages(token, (TLRPC.TL_messages_forwardMessages) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_getMessages) {
+            getMessages(token, (TLRPC.TL_messages_getMessages) req, cb, cbTs);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.sendChangePhoneCode) {
+            changeEmailCode(((org.telegram.tgnet.tl.TL_account.sendChangePhoneCode) req).phone_number, token, cb, cbTs);
+        } else if (req instanceof org.telegram.tgnet.tl.TL_account.changePhone) {
+            org.telegram.tgnet.tl.TL_account.changePhone cp = (org.telegram.tgnet.tl.TL_account.changePhone) req;
+            JSONObject p = new JSONObject();
+            p.put("email", cp.phone_number == null ? "" : cp.phone_number.trim().toLowerCase());
+            p.put("code", cp.phone_code == null ? "" : cp.phone_code.trim());
+            try {
+                JSONObject r = api("email_change_verify", token, p);
+                respond(cb, cbTs, mkUserJson(r.getJSONObject("me"), myId()), null);
+            } catch (MetagramApi.ApiException e) {
+                String t = "CODE_INVALID".equals(e.code) ? "PHONE_CODE_INVALID" : "CODE_EXPIRED".equals(e.code) ? "PHONE_CODE_EXPIRED" : loginErrorText(e.code);
+                respond(cb, cbTs, null, err(400, t));
+            }
         } else if (req instanceof TLRPC.TL_contacts_getContacts) {
             contacts(token, cb, cbTs);
         } else if (req instanceof TLRPC.TL_users_getFullUser) {
@@ -454,6 +541,9 @@ public class MetagramShim {
         p.put("peer", sp);
         p.put("text", req.message);
         p.put("rid", String.valueOf(req.random_id));
+        if (req.reply_to instanceof TLRPC.TL_inputReplyToMessage && req.reply_to.reply_to_msg_id > 0) {
+            p.put("reply", req.reply_to.reply_to_msg_id);
+        }
         JSONObject r = api("send", token, p);
         JSONObject mj = r.getJSONObject("message");
         long me = myId();
@@ -473,6 +563,117 @@ public class MetagramShim {
         u.seq = 0;
         addPeople(u.users, u.chats, r);
         respond(cb, cbTs, u, null);
+    }
+
+    private static void editMessage(String token, TLRPC.TL_messages_editMessage req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("id", req.id);
+        p.put("text", req.message == null ? "" : req.message);
+        JSONObject r = api("edit", token, p);
+        TLRPC.Message m = mkMessage(r.getJSONObject("message"), myId(), false);
+        org.telegram.tgnet.tl.TL_update.TL_updateEditMessage ue = new org.telegram.tgnet.tl.TL_update.TL_updateEditMessage();
+        ue.message = m;
+        ue.pts = MessagesStorage.getInstance(cur()).getLastPtsValue();
+        ue.pts_count = 0;
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.updates.add(ue);
+        u.date = (int) (System.currentTimeMillis() / 1000);
+        u.seq = 0;
+        addPeople(u.users, u.chats, r);
+        respond(cb, cbTs, u, null);
+    }
+
+    private static void forwardMessages(String token, TLRPC.TL_messages_forwardMessages req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long to = peerOf(req.to_peer);
+        if (to < 0) {
+            soon(req);
+            respond(cb, cbTs, null, err(400, SOON_TEXT));
+            return;
+        }
+        JSONObject p = new JSONObject();
+        JSONArray ids = new JSONArray();
+        for (Integer i : req.id) {
+            ids.put(i.intValue());
+        }
+        JSONArray rids = new JSONArray();
+        for (Long l : req.random_id) {
+            rids.put(String.valueOf(l));
+        }
+        p.put("ids", ids);
+        p.put("rids", rids);
+        p.put("to_peer", to);
+        JSONObject r = api("forward", token, p);
+        JSONArray ms = r.optJSONArray("messages");
+        long me = myId();
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        int prev = r.optInt("prev", 0);
+        if (ms != null) {
+            for (int i = 0; i < ms.length(); i++) {
+                JSONObject mj = ms.getJSONObject(i);
+                TLRPC.Message m = mkMessage(mj, me, false);
+                org.telegram.tgnet.tl.TL_update.TL_updateMessageID uid = new org.telegram.tgnet.tl.TL_update.TL_updateMessageID();
+                uid.id = m.id;
+                try {
+                    uid.random_id = Long.parseLong(mj.optString("rid", "0"));
+                } catch (NumberFormatException e) {
+                    uid.random_id = 0;
+                }
+                org.telegram.tgnet.tl.TL_update.TL_updateNewMessage unm = new org.telegram.tgnet.tl.TL_update.TL_updateNewMessage();
+                unm.message = m;
+                unm.pts = m.id;
+                unm.pts_count = Math.max(1, m.id - (prev > 0 ? prev : m.id - 1));
+                prev = m.id;
+                u.updates.add(uid);
+                u.updates.add(unm);
+            }
+        }
+        u.date = (int) (System.currentTimeMillis() / 1000);
+        u.seq = 0;
+        addPeople(u.users, u.chats, r);
+        respond(cb, cbTs, u, null);
+    }
+
+    private static void getMessages(String token, TLRPC.TL_messages_getMessages req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject p = new JSONObject();
+        JSONArray ids = new JSONArray();
+        for (Integer i : req.id) {
+            ids.put(i.intValue());
+        }
+        p.put("ids", ids);
+        JSONObject r = api("get", token, p);
+        TLRPC.TL_messages_messages res = new TLRPC.TL_messages_messages();
+        JSONArray ms = r.optJSONArray("messages");
+        long me = myId();
+        if (ms != null) {
+            for (int i = 0; i < ms.length(); i++) {
+                res.messages.add(mkMessage(ms.getJSONObject(i), me, false));
+            }
+        }
+        addPeople(res.users, res.chats, r);
+        res.count = res.messages.size();
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void changeEmailCode(String email, String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) {
+        try {
+            JSONObject b = new JSONObject();
+            b.put("email", email == null ? "" : email.trim().toLowerCase());
+            JSONObject r = api("email_change_send", token, b);
+            TLRPC.TL_auth_sentCode sc = new TLRPC.TL_auth_sentCode();
+            TLRPC.TL_auth_sentCodeTypeSms type = new TLRPC.TL_auth_sentCodeTypeSms();
+            type.length = 6;
+            sc.type = type;
+            sc.phone_code_hash = "metagram";
+            sc.next_type = new TLRPC.TL_auth_codeTypeSms();
+            sc.timeout = r.optInt("wait", 60);
+            sc.flags = 2 | 4;
+            respond(cb, cbTs, sc, null);
+        } catch (MetagramApi.ApiException e) {
+            respond(cb, cbTs, null, err(400, loginErrorText(e.code)));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            respond(cb, cbTs, null, err(400, loginErrorText("NETWORK")));
+        }
     }
 
     private static void fullChat(String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
@@ -526,8 +727,9 @@ public class MetagramShim {
         respond(cb, cbTs, v, null);
     }
 
+    /** The "contacts" list is the list of people who are online right now (and allow to be shown there). */
     private static void contacts(String token, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
-        JSONObject r = api("state", token, null);
+        JSONObject r = api("online", token, null);
         TLRPC.TL_contacts_contacts res = new TLRPC.TL_contacts_contacts();
         long me = myId();
         JSONArray us = r.optJSONArray("users");
@@ -601,29 +803,45 @@ public class MetagramShim {
         respond(cb, cbTs, res, null);
     }
 
-    // privacy: only the phone-number settings exist (they now mean "email"); 1 = everybody, 2 = my contacts, 0 = nobody
+    // privacy: 1 = everybody, 0 = nobody. Phone-number keys mean "email"; the Calls key means "show me in the online tab";
+    // the last-seen key is last seen / online status.
     private static TLRPC.PrivacyRule ruleFor(int v) {
-        if (v == 0) {
-            return new TLRPC.TL_privacyValueDisallowAll();
+        return v == 0 ? new TLRPC.TL_privacyValueDisallowAll() : new TLRPC.TL_privacyValueAllowAll();
+    }
+
+    private static String privacyField(TLRPC.InputPrivacyKey key) {
+        if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber) {
+            return "see";
+        } else if (key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone) {
+            return "find";
+        } else if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneCall) {
+            return "online";
+        } else if (key instanceof TLRPC.TL_inputPrivacyKeyStatusTimestamp) {
+            return "seen";
         }
-        return v == 2 ? new TLRPC.TL_privacyValueAllowContacts() : new TLRPC.TL_privacyValueAllowAll();
+        return null;
     }
 
     private static void privacyGet(String token, TLRPC.InputPrivacyKey key, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
         org.telegram.tgnet.tl.TL_account.privacyRules res = new org.telegram.tgnet.tl.TL_account.privacyRules();
         int v = 1;
-        if (key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber || key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone) {
+        String f = privacyField(key);
+        if (f != null) {
             JSONObject r = api("privacy_get", token, null);
-            v = key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber ? r.optInt("see", 0) : r.optInt("find", 1);
+            v = r.optInt(f, "see".equals(f) ? 0 : 1);
+        }
+        if ("find".equals(f)) {
+            res.rules.add(v == 0 ? new TLRPC.TL_privacyValueAllowContacts() : new TLRPC.TL_privacyValueAllowAll());
+            respond(cb, cbTs, res, null);
+            return;
         }
         res.rules.add(ruleFor(v));
         respond(cb, cbTs, res, null);
     }
 
     private static void privacySet(String token, org.telegram.tgnet.tl.TL_account.setPrivacy req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
-        boolean see = req.key instanceof TLRPC.TL_inputPrivacyKeyPhoneNumber;
-        boolean find = req.key instanceof TLRPC.TL_inputPrivacyKeyAddedByPhone;
-        if (!see && !find) {
+        String f = privacyField(req.key);
+        if (f == null) {
             soon(req);
             respond(cb, cbTs, null, err(400, SOON_TEXT));
             return;
@@ -632,17 +850,17 @@ public class MetagramShim {
         for (TLRPC.InputPrivacyRule rule : req.rules) {
             if (rule instanceof TLRPC.TL_inputPrivacyValueDisallowAll) {
                 v = 0;
-            } else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowContacts) {
-                v = 2;
+            } else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowContacts && "find".equals(f)) {
+                v = 0;
             } else if (rule instanceof TLRPC.TL_inputPrivacyValueAllowAll) {
                 v = 1;
             }
         }
         JSONObject p = new JSONObject();
-        p.put(see ? "see" : "find", v);
+        p.put(f, v);
         api("privacy_set", token, p);
         org.telegram.tgnet.tl.TL_account.privacyRules res = new org.telegram.tgnet.tl.TL_account.privacyRules();
-        res.rules.add(ruleFor(v));
+        res.rules.add("find".equals(f) && v == 0 ? new TLRPC.TL_privacyValueAllowContacts() : ruleFor(v));
         respond(cb, cbTs, res, null);
     }
 
@@ -734,7 +952,23 @@ public class MetagramShim {
         u.self = self;
         u.contact = !self && !system;
         u.photo = new TLRPC.TL_userProfilePhotoEmpty();
-        u.status = new TLRPC.TL_userStatusRecently();
+        int nowSec = (int) (System.currentTimeMillis() / 1000);
+        int seenAt = j.optInt("seen");
+        if (self) {
+            TLRPC.TL_userStatusOnline on = new TLRPC.TL_userStatusOnline();
+            on.expires = nowSec + 300;
+            u.status = on;
+        } else if (!system && j.optBoolean("online")) {
+            TLRPC.TL_userStatusOnline on = new TLRPC.TL_userStatusOnline();
+            on.expires = nowSec + 90;
+            u.status = on;
+        } else if (!system && !j.optBoolean("hidden") && seenAt > 0) {
+            TLRPC.TL_userStatusOffline off = new TLRPC.TL_userStatusOffline();
+            off.was_online = seenAt;
+            u.status = off;
+        } else {
+            u.status = new TLRPC.TL_userStatusRecently();
+        }
         u.flags = 1 | 2 | 32 | 64;
         if (u.last_name != null) {
             u.flags |= 4;
@@ -792,6 +1026,28 @@ public class MetagramShim {
         m.out = from == me;
         m.media = new TLRPC.TL_messageMediaEmpty();
         m.flags = 256 | 512;
+        int replyTo = j.optInt("r", 0);
+        if (replyTo > 0) {
+            TLRPC.TL_messageReplyHeader rh = new TLRPC.TL_messageReplyHeader();
+            rh.flags = 16;
+            rh.reply_to_msg_id = replyTo;
+            m.reply_to = rh;
+            m.flags |= 8;
+        }
+        int editDate = j.optInt("e", 0);
+        if (editDate > 0) {
+            m.edit_date = editDate;
+            m.flags |= 32768;
+        }
+        String fwdName = j.optString("fn", "");
+        if (fwdName.length() > 0) {
+            TLRPC.TL_messageFwdHeader fh = new TLRPC.TL_messageFwdHeader();
+            fh.flags = 32 | 4;
+            fh.from_name = fwdName;
+            fh.date = m.date;
+            m.fwd_from = fh;
+            m.flags |= 4;
+        }
         m.dialog_id = dialog;
         m.unread = incomingUnread && !m.out;
         return m;
@@ -878,38 +1134,49 @@ public class MetagramShim {
     // ---------------------------------------------------------------- live updates (long polling)
 
     private static synchronized void startPolling(final int account) {
-        if (pollRun && pollThread != null && pollThread.isAlive()) {
+        final Poll ps = poll(account);
+        if (ps.run && ps.thread != null && ps.thread.isAlive()) {
             return;
         }
-        pollRun = true;
-        pollAccount = account;
-        pollThread = new Thread(() -> {
+        ps.run = true;
+        ps.thread = new Thread(() -> {
+            CUR.set(account);
             int failures = 0;
-            while (pollRun) {
+            while (ps.run) {
                 try {
                     String token = getToken();
                     if (token == null) {
                         break;
                     }
-                    int since = Math.max(MessagesStorage.getInstance(pollAccount).getLastPtsValue(), localSeen);
+                    int since = Math.max(MessagesStorage.getInstance(account).getLastPtsValue(), ps.localSeen);
                     JSONObject b = new JSONObject();
                     b.put("op", "poll");
                     b.put("token", token);
                     b.put("since", since);
                     b.put("wait", MetagramConfig.POLL_WAIT_SECONDS);
+                    b.put("fg", ApplicationLoader.mainInterfacePaused ? 0 : 1);
+                    if (ps.ev >= 0) {
+                        b.put("ev", ps.ev);
+                    }
+                    if (ps.eph >= 0) {
+                        b.put("eph", ps.eph);
+                    }
                     JSONObject r = MetagramApi.call(b, (MetagramConfig.POLL_WAIT_SECONDS + 15) * 1000);
                     failures = 0;
+                    ps.ev = r.optInt("evmax", ps.ev);
+                    ps.eph = r.optInt("ephmax", ps.eph);
+                    applyLive(account, ps, r);
                     JSONArray ms = r.optJSONArray("messages");
                     if (ms != null && ms.length() > 0) {
-                        localSeen = Math.max(localSeen, r.optInt("last"));
+                        ps.localSeen = Math.max(ps.localSeen, r.optInt("last"));
                         // small delay so a reply to our own send is processed first
                         Utilities.stageQueue.postRunnable(() ->
-                                AccountInstance.getInstance(pollAccount).getMessagesController().getDifference(), 700);
+                                AccountInstance.getInstance(account).getMessagesController().getDifference(), 700);
                         Thread.sleep(800);
                     }
                 } catch (MetagramApi.ApiException e) {
                     if ("AUTH".equals(e.code)) {
-                        sessionKilled(pollAccount);
+                        sessionKilled(account);
                         break;
                     }
                     failures++;
@@ -919,9 +1186,122 @@ public class MetagramShim {
                     sleepQuiet(Math.min(30000, 3000 * failures));
                 }
             }
-        }, "MetagramPoll");
-        pollThread.setDaemon(true);
-        pollThread.start();
+        }, "MetagramPoll" + account);
+        ps.thread.setDaemon(true);
+        ps.thread.start();
+    }
+
+    /** Turns edits, deletes, typing, read receipts and online changes from the server into normal Telegram updates. */
+    private static void applyLive(final int account, Poll ps, JSONObject r) throws Exception {
+        final long me = myId();
+        int pts = MessagesStorage.getInstance(account).getLastPtsValue();
+        int nowSec = (int) (System.currentTimeMillis() / 1000);
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = nowSec;
+        u.seq = 0;
+        boolean any = false;
+        JSONArray evs = r.optJSONArray("evs");
+        if (evs != null) {
+            org.telegram.tgnet.tl.TL_update.TL_updateDeleteMessages del = null;
+            for (int i = 0; i < evs.length(); i++) {
+                JSONObject e = evs.getJSONObject(i);
+                if ("edit".equals(e.optString("k"))) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateEditMessage ue = new org.telegram.tgnet.tl.TL_update.TL_updateEditMessage();
+                    ue.message = mkMessage(e.getJSONObject("m"), me, false);
+                    ue.pts = pts;
+                    ue.pts_count = 0;
+                    u.updates.add(ue);
+                    any = true;
+                } else {
+                    if (del == null) {
+                        del = new org.telegram.tgnet.tl.TL_update.TL_updateDeleteMessages();
+                        del.pts = pts;
+                        del.pts_count = 0;
+                    }
+                    del.messages.add(e.optInt("mid"));
+                }
+            }
+            if (del != null) {
+                u.updates.add(del);
+                any = true;
+            }
+        }
+        JSONArray eph = r.optJSONArray("eph");
+        if (eph != null) {
+            for (int i = 0; i < eph.length(); i++) {
+                JSONObject e = eph.getJSONObject(i);
+                long from = e.optLong("u");
+                if ("typing".equals(e.optString("k"))) {
+                    if (e.optLong("p") == 0) {
+                        org.telegram.tgnet.tl.TL_update.TL_updateChatUserTyping t = new org.telegram.tgnet.tl.TL_update.TL_updateChatUserTyping();
+                        t.chat_id = MetagramConfig.GROUP_ID;
+                        TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+                        pu.user_id = from;
+                        t.from_id = pu;
+                        t.action = new TLRPC.TL_sendMessageTypingAction();
+                        u.updates.add(t);
+                    } else {
+                        org.telegram.tgnet.tl.TL_update.TL_updateUserTyping t = new org.telegram.tgnet.tl.TL_update.TL_updateUserTyping();
+                        t.user_id = from;
+                        t.action = new TLRPC.TL_sendMessageTypingAction();
+                        u.updates.add(t);
+                    }
+                    any = true;
+                } else if ("read".equals(e.optString("k"))) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateReadHistoryOutbox ro = new org.telegram.tgnet.tl.TL_update.TL_updateReadHistoryOutbox();
+                    TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+                    pu.user_id = from;
+                    ro.peer = pu;
+                    ro.max_id = e.optInt("max");
+                    ro.pts = pts;
+                    ro.pts_count = 0;
+                    u.updates.add(ro);
+                    any = true;
+                }
+            }
+        }
+        JSONArray on = r.optJSONArray("online");
+        boolean onlineChanged = false;
+        if (on != null) {
+            java.util.HashSet<Long> now = new java.util.HashSet<>();
+            for (int i = 0; i < on.length(); i++) {
+                JSONObject o = on.getJSONObject(i);
+                long id = o.optLong("id");
+                now.add(id);
+                if (!ps.online.contains(id)) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateUserStatus us = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
+                    us.user_id = id;
+                    TLRPC.TL_userStatusOnline st = new TLRPC.TL_userStatusOnline();
+                    st.expires = nowSec + 90;
+                    us.status = st;
+                    u.updates.add(us);
+                    any = true;
+                }
+            }
+            for (Long id : ps.online) {
+                if (!now.contains(id)) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateUserStatus us = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
+                    us.user_id = id;
+                    TLRPC.TL_userStatusOffline st = new TLRPC.TL_userStatusOffline();
+                    st.was_online = nowSec;
+                    us.status = st;
+                    u.updates.add(us);
+                    any = true;
+                }
+            }
+            onlineChanged = ps.onlineKnown && !now.equals(ps.online);
+            ps.online.clear();
+            ps.online.addAll(now);
+            ps.onlineKnown = true;
+        }
+        if (any) {
+            addPeople(u.users, u.chats, r);
+            Utilities.stageQueue.postRunnable(() ->
+                    AccountInstance.getInstance(account).getMessagesController().processUpdates(u, false));
+        }
+        if (onlineChanged) {
+            Utilities.stageQueue.postRunnable(() -> AccountInstance.getInstance(account).getContactsController().loadContacts(false, 0));
+        }
     }
 
     private static void sleepQuiet(long ms) {
@@ -1000,6 +1380,10 @@ public class MetagramShim {
                 return fa ? "\u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0645\u0639\u062A\u0628\u0631 \u0646\u06CC\u0633\u062A. \u06F5 \u062A\u0627 \u06F3\u06F2 \u062D\u0631\u0641 \u0627\u0646\u06AF\u0644\u06CC\u0633\u06CC\u060C \u0639\u062F\u062F \u06CC\u0627 _ \u0648 \u0628\u0627 \u062D\u0631\u0641 \u0634\u0631\u0648\u0639 \u0634\u0648\u062F." : "Invalid username. Use 5-32 letters, digits or _, starting with a letter.";
             case "USERNAME_OCCUPIED":
                 return fa ? "\u0627\u06CC\u0646 \u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0642\u0628\u0644\u0627\u064B \u06AF\u0631\u0641\u062A\u0647 \u0634\u062F\u0647 \u0627\u0633\u062A." : "This username is already taken.";
+            case "EMAIL_OCCUPIED":
+                return fa ? "\u0627\u06CC\u0646 \u0627\u06CC\u0645\u06CC\u0644 \u0628\u0631\u0627\u06CC \u062D\u0633\u0627\u0628 \u062F\u06CC\u06AF\u0631\u06CC \u0627\u0633\u062A." : "This email belongs to another account.";
+            case "SAME_EMAIL":
+                return fa ? "\u0627\u06CC\u0646 \u0647\u0645\u0627\u0646 \u0627\u06CC\u0645\u06CC\u0644 \u0641\u0639\u0644\u06CC \u0634\u0645\u0627 \u0627\u0633\u062A." : "This is already your email.";
             case "NETWORK":
                 return fa ? "\u0627\u062A\u0635\u0627\u0644 \u0628\u0647 \u0633\u0631\u0648\u0631 \u0628\u0631\u0642\u0631\u0627\u0631 \u0646\u0634\u062F. \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u06CC\u0627 \u0641\u06CC\u0644\u062A\u0631\u0634\u06A9\u0646 \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F." : "Could not reach the server. Check your internet or VPN.";
             default:
@@ -1076,6 +1460,7 @@ public class MetagramShim {
     }
 
     public static void resumePolling(int account) {
+        CUR.set(account);
         if (getToken() != null) {
             startPolling(account);
         }

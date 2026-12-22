@@ -372,6 +372,25 @@ replace_once(LA,
             final TLMethod<TLRPC.auth_Authorization> request;""",
     "sign-up username validation")
 
+# 6e) privacy screens: "Calls" row = "show me in the online-people tab", no "My Contacts", no exceptions
+PS = os.path.join(SRC, "ui/PrivacySettingsActivity.java")
+replace_once(PS, "        phoneNumberRow = rowCount++;\n        lastSeenRow = rowCount++;",
+             "        phoneNumberRow = rowCount++;\n        callsRow = rowCount++;\n        lastSeenRow = rowCount++;", "privacy: online-tab row under email row")
+replace_once(PS, "        forwardsRow = rowCount++;\n        callsRow = rowCount++;", "        forwardsRow = rowCount++;", "privacy: remove old calls row position")
+replace_once(PS, 'getString("Calls", R.string.Calls)', "org.telegram.messenger.MetagramShim.onlineTabLabel()", "privacy: online-tab row label")
+PC = os.path.join(SRC, "ui/PrivacyControlActivity.java")
+OWN = "(rulesType == PRIVACY_RULES_TYPE_PHONE || rulesType == PRIVACY_RULES_TYPE_CALLS || rulesType == PRIVACY_RULES_TYPE_LASTSEEN)"
+replace_once(PC, "everybodyRow = rowCount++;\n        myContactsRow = rowCount++;",
+             "everybodyRow = rowCount++;\n        myContactsRow = " + OWN + " ? -1 : rowCount++;", "privacy: hide My Contacts option")
+replace_once(PC, "} else if (rulesType != PRIVACY_RULES_TYPE_VOICE_MESSAGES || getUserConfig().isPremium()) {\n            shareSectionRow = rowCount++;",
+             "} else if (!" + OWN + " && (rulesType != PRIVACY_RULES_TYPE_VOICE_MESSAGES || getUserConfig().isPremium())) {\n            shareSectionRow = rowCount++;",
+             "privacy: hide exceptions and p2p section")
+replace_once(PC, "radioCell.setText(LocaleController.getString(R.string.LastSeenContacts), currentSubType == 1, false);",
+             "radioCell.setText(LocaleController.getString(R.string.LastSeenNobody), currentSubType == 1, false);", "privacy: find-by-email second option = Nobody")
+replace_once(PC, "privacyCell.setText(spannableStringBuilder);", "privacyCell.setText(LocaleController.getString(R.string.PrivacyPhoneInfo));", "privacy: simple email info text")
+replace_once(PC, "simpleActionBar.setTitle(LocaleController.getString(R.string.Calls));",
+             "simpleActionBar.setTitle(org.telegram.messenger.MetagramShim.onlineTabLabel());", "privacy: online-tab title")
+
 # 7) smaller + faster build: phones only (arm)
 ab = os.path.join(tg, "TMessagesProj_App/build.gradle")
 s = rd(ab)
