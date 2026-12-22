@@ -964,7 +964,7 @@ public class MetagramShim {
             u.status = on;
         } else if (!system && !j.optBoolean("hidden") && seenAt > 0) {
             TLRPC.TL_userStatusOffline off = new TLRPC.TL_userStatusOffline();
-            off.was_online = seenAt;
+            off.expires = seenAt;
             u.status = off;
         } else {
             u.status = new TLRPC.TL_userStatusRecently();
@@ -1283,7 +1283,7 @@ public class MetagramShim {
                     org.telegram.tgnet.tl.TL_update.TL_updateUserStatus us = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
                     us.user_id = id;
                     TLRPC.TL_userStatusOffline st = new TLRPC.TL_userStatusOffline();
-                    st.was_online = nowSec;
+                    st.expires = nowSec;
                     us.status = st;
                     u.updates.add(us);
                     any = true;

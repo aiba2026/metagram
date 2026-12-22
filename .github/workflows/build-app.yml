@@ -63,7 +63,7 @@ jobs:
             if chmod +x gradlew; ./gradlew :TMessagesProj_App:assembleAfatRelease --no-daemon --stacktrace > ../build.log 2>&1; then
               tail -5 ../build.log; exit 0
             fi
-            echo "Attempt $i failed"; tail -40 ../build.log
+            echo "Attempt $i failed"; grep -nE "error:|^e: |Execution failed|What went wrong" -A3 ../build.log | head -60; tail -15 ../build.log
             if ! grep -q "429\|Could not resolve\|Could not GET" ../build.log; then exit 1; fi
             sleep 60
           done
