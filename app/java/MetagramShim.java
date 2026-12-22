@@ -146,21 +146,35 @@ public class MetagramShim {
 
     private static final java.util.concurrent.ConcurrentHashMap<Integer, String> RES_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** Name of a string resource (the same as Telegram's string key); used when the caller passed only the resource id. */
+    private static java.util.HashMap<Integer, String> KNOWN_KEYS;
+
+    private static synchronized String knownKey(int res) {
+        if (KNOWN_KEYS == null) {
+            java.util.HashMap<Integer, String> m = new java.util.HashMap<>();
+            m.put(R.string.Contacts, "Contacts");
+            m.put(R.string.MainTabsContacts, "MainTabsContacts");
+            m.put(R.string.YourContacts, "YourContacts");
+            m.put(R.string.PhoneMobile, "PhoneMobile");
+            m.put(R.string.PrivacyPhone, "PrivacyPhone");
+            m.put(R.string.PrivacyPhoneTitle, "PrivacyPhoneTitle");
+            m.put(R.string.PrivacyPhoneTitle2, "PrivacyPhoneTitle2");
+            m.put(R.string.PrivacyPhoneInfo, "PrivacyPhoneInfo");
+            m.put(R.string.PrivacyPhoneInfo3, "PrivacyPhoneInfo3");
+            m.put(R.string.WhoCanCallMe, "WhoCanCallMe");
+            m.put(R.string.WhoCanCallMeInfo, "WhoCanCallMeInfo");
+            m.put(R.string.CustomCallInfo, "CustomCallInfo");
+            m.put(R.string.TapToChangePhone, "TapToChangePhone");
+            KNOWN_KEYS = m;
+        }
+        return KNOWN_KEYS.get(res);
+    }
+
+    /** Key of a string resource (the same as Telegram's string key); used when the caller passed only the resource id. */
     public static String resKey(int res) {
         if (res == 0) {
             return null;
         }
-        String v = RES_KEYS.get(res);
-        if (v == null) {
-            try {
-                v = ApplicationLoader.applicationContext.getResources().getResourceEntryName(res);
-            } catch (Throwable e) {
-                v = "";
-            }
-            RES_KEYS.put(res, v);
-        }
-        return v.length() == 0 ? null : v;
+        return knownKey(res);
     }
 
     public static String onlineTabLabel() {
