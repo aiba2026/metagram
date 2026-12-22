@@ -46,6 +46,7 @@ public class MetagramShim {
     private static class Poll {
         Thread thread;
         volatile boolean run;
+        volatile int gen;
         volatile int localSeen;
         int ev = -1;
         int eph = -1;
@@ -77,8 +78,15 @@ public class MetagramShim {
     }
 
     public static void clearSession() {
-        poll(cur()).run = false;
-        prefs().edit().remove(k("token")).remove(k("uid")).remove(k("uname")).apply();
+        Poll ps = poll(cur());
+        ps.run = false;
+        ps.gen++;
+        ps.ev = -1;
+        ps.eph = -1;
+        ps.localSeen = 0;
+        ps.online.clear();
+        ps.onlineKnown = false;
+        prefs().edit().remove(k("token")).remove(k("uid")).remove(k("uname")).remove(k("evcur")).apply();
     }
 
     /** Shows our name wherever the app (or a downloaded language pack) says Telegram. Links are left alone. */
@@ -1179,13 +1187,14 @@ public class MetagramShim {
             return;
         }
         ps.run = true;
+        final int myGen = ++ps.gen;
         ps.thread = new Thread(() -> {
             CUR.set(account);
             int failures = 0;
             if (ps.ev < 0) {
                 ps.ev = prefs().getInt(k("evcur"), -1); // catch up on edits/deletes made while the app was closed
             }
-            while (ps.run) {
+            while (ps.run && ps.gen == myGen) {
                 try {
                     String token = getToken();
                     if (token == null) {
@@ -1206,6 +1215,9 @@ public class MetagramShim {
                     }
                     JSONObject r = MetagramApi.call(b, (MetagramConfig.POLL_WAIT_SECONDS + 15) * 1000);
                     failures = 0;
+                    if (ps.gen != myGen) {
+                        break; // signed out (or re-signed in) while waiting: this thread is obsolete
+                    }
                     ps.ev = r.optInt("evmax", ps.ev);
                     if (ps.ev >= 0) {
                         prefs().edit().putInt(k("evcur"), ps.ev).apply();
