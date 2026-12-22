@@ -391,6 +391,11 @@ replace_once(PC, "privacyCell.setText(spannableStringBuilder);", "privacyCell.se
 replace_once(PC, "simpleActionBar.setTitle(LocaleController.getString(R.string.Calls));",
              "simpleActionBar.setTitle(org.telegram.messenger.MetagramShim.onlineTabLabel());", "privacy: online-tab title")
 
+# 6f) settings footer: our own version next to Telegram's
+replace_once(os.path.join(SRC, "ui/SettingsActivity.java"),
+    '"v%s (%d)\\n%s", pInfo.versionName, code, abi',
+    '"v%s (%d)\\nMetagram v0.1.0\\n%s", pInfo.versionName, code, abi', "settings: Metagram version line")
+
 # 7) smaller + faster build: phones only (arm)
 ab = os.path.join(tg, "TMessagesProj_App/build.gradle")
 s = rd(ab)
