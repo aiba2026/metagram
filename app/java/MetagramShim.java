@@ -120,8 +120,15 @@ public class MetagramShim {
                     return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0646 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061F" : "Who can find me by my email?";
                 case "PrivacyPhoneInfo3":
                     return fa ? "\u0627\u06AF\u0631 \u00AB\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646\u00BB \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F\u060C \u06A9\u0633\u06CC \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0634\u0645\u0627 \u0631\u0627 \u0628\u0627 \u0627\u06CC\u0645\u06CC\u0644 \u067E\u06CC\u062F\u0627 \u06A9\u0646\u062F\u061B \u0627\u0645\u0627 \u0628\u0627 \u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0647\u0645\u0686\u0646\u0627\u0646 \u067E\u06CC\u062F\u0627 \u0645\u06CC\u200C\u0634\u0648\u06CC\u062F." : "With \u201CMy Contacts\u201D nobody can find you by email, but your username still works.";
+                case "Contacts":
                 case "MainTabsContacts":
                     return fa ? "\u0622\u0646\u0644\u0627\u06CC\u0646" : "Online";
+                case "YourContacts":
+                    return fa ? "\u0622\u0646\u0644\u0627\u06CC\u0646\u200C\u0647\u0627\u06CC \u0645\u062A\u0627\u06AF\u0631\u0627\u0645" : "Online on Metagram";
+                case "PhoneMobile":
+                    return fa ? "\u0627\u06CC\u0645\u06CC\u0644" : "Email";
+                case "CustomCallInfo":
+                    return "";
                 case "WhoCanCallMe":
                     return fa ? "\u0686\u0647 \u06A9\u0633\u06CC \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0645\u0631\u0627 \u062F\u0631 \u062A\u0628 \u0627\u0641\u0631\u0627\u062F \u0622\u0646\u0644\u0627\u06CC\u0646 \u0628\u0628\u06CC\u0646\u062F\u061F" : "Who can see me in the online people tab?";
                 case "WhoCanCallMeInfo":
@@ -135,6 +142,25 @@ public class MetagramShim {
             }
         }
         return brand(s);
+    }
+
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, String> RES_KEYS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Name of a string resource (the same as Telegram's string key); used when the caller passed only the resource id. */
+    public static String resKey(int res) {
+        if (res == 0) {
+            return null;
+        }
+        String v = RES_KEYS.get(res);
+        if (v == null) {
+            try {
+                v = ApplicationLoader.applicationContext.getResources().getResourceEntryName(res);
+            } catch (Throwable e) {
+                v = "";
+            }
+            RES_KEYS.put(res, v);
+        }
+        return v.length() == 0 ? null : v;
     }
 
     public static String onlineTabLabel() {
@@ -1142,6 +1168,9 @@ public class MetagramShim {
         ps.thread = new Thread(() -> {
             CUR.set(account);
             int failures = 0;
+            if (ps.ev < 0) {
+                ps.ev = prefs().getInt(k("evcur"), -1); // catch up on edits/deletes made while the app was closed
+            }
             while (ps.run) {
                 try {
                     String token = getToken();
@@ -1164,6 +1193,9 @@ public class MetagramShim {
                     JSONObject r = MetagramApi.call(b, (MetagramConfig.POLL_WAIT_SECONDS + 15) * 1000);
                     failures = 0;
                     ps.ev = r.optInt("evmax", ps.ev);
+                    if (ps.ev >= 0) {
+                        prefs().edit().putInt(k("evcur"), ps.ev).apply();
+                    }
                     ps.eph = r.optInt("ephmax", ps.eph);
                     applyLive(account, ps, r);
                     JSONArray ms = r.optJSONArray("messages");

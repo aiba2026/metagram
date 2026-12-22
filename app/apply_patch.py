@@ -282,7 +282,7 @@ print("OK logo / icons")
 replace_once(os.path.join(SRC, "messenger/LocaleController.java"),
     "private String getStringV2(String key, @StringRes int stringRes, String fallback) {",
     "private String getStringV2(String key, @StringRes int stringRes, String fallback) {\n"
-    "        return MetagramShim.brand(key, getStringV2Raw(key, stringRes, fallback));\n"
+    "        return MetagramShim.brand(key != null ? key : MetagramShim.resKey(stringRes), getStringV2Raw(key, stringRes, fallback));\n"
     "    }\n\n"
     "    @Nullable\n"
     "    private String getStringV2Raw(String key, @StringRes int stringRes, String fallback) {",
