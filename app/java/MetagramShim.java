@@ -2,7 +2,9 @@ package org.telegram.messenger;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Base64;
 import android.widget.Toast;
+import org.telegram.tgnet.NativeByteBuffer;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -20,6 +22,13 @@ import java.util.regex.Pattern;
  * Everything that is not implemented answers with the error COMING_SOON.
  */
 public class MetagramShim {
+    /** typing / read / status calls get their own thread so a slow request on globalQueue never delays them */
+    private static final java.util.concurrent.ExecutorService FAST = java.util.concurrent.Executors.newSingleThreadExecutor();
+    /** photo uploads / downloads and AI calls can be slow; they must not hold up the main request queue */
+    private static final java.util.concurrent.ExecutorService FILES = java.util.concurrent.Executors.newFixedThreadPool(3);
+    /** width/height of photos being uploaded, read from the first uploaded part (JPEG header) */
+    private static final java.util.concurrent.ConcurrentHashMap<Long, int[]> DIMS = new java.util.concurrent.ConcurrentHashMap<>();
+
 
     public static final String SOON_TEXT = "COMING_SOON";
     public static final long SYSTEM_USER_ID = 1000;
@@ -218,7 +227,9 @@ public class MetagramShim {
             }
             return false; // let the normal Telegram connection answer this one
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        boolean fast = req instanceof TLRPC.TL_messages_setTyping || req instanceof TLRPC.TL_messages_readHistory
+                || req instanceof org.telegram.tgnet.tl.TL_account.updateStatus;
+        Runnable job = () -> {
             CUR.set(account);
             try {
                 dispatch(account, req, cb, cbTs);
@@ -231,7 +242,11 @@ public class MetagramShim {
                 FileLog.e(e);
                 respond(cb, cbTs, null, err(400, "METAGRAM_INTERNAL"));
             }
-        });
+        };
+        boolean files = req instanceof TLRPC.TL_upload_saveFilePart || req instanceof TLRPC.TL_upload_saveBigFilePart
+                || req instanceof TLRPC.TL_upload_getFile || req instanceof TLRPC.TL_messages_translateText
+                || req instanceof TLRPC.TL_messages_summarizeText || req instanceof TLRPC.TL_messages_composeMessageWithAI;
+        if (fast) FAST.execute(job); else if (files) FILES.execute(job); else Utilities.globalQueue.postRunnable(job);
         return true;
     }
 
@@ -363,6 +378,24 @@ public class MetagramShim {
             forwardMessages(token, (TLRPC.TL_messages_forwardMessages) req, cb, cbTs);
         } else if (req instanceof TLRPC.TL_messages_getMessages) {
             getMessages(token, (TLRPC.TL_messages_getMessages) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_upload_saveFilePart || req instanceof TLRPC.TL_upload_saveBigFilePart) {
+            savePart(token, req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_sendMedia) {
+            sendMedia(token, (TLRPC.TL_messages_sendMedia) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_upload_getFile) {
+            getFile(token, (TLRPC.TL_upload_getFile) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_search) {
+            searchMessages(token, (TLRPC.TL_messages_search) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_updatePinnedMessage) {
+            pinMessage(token, (TLRPC.TL_messages_updatePinnedMessage) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_sendReaction) {
+            sendReaction(token, (TLRPC.TL_messages_sendReaction) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_translateText) {
+            aiTranslate(token, (TLRPC.TL_messages_translateText) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_summarizeText) {
+            aiSummarize(token, (TLRPC.TL_messages_summarizeText) req, cb, cbTs);
+        } else if (req instanceof TLRPC.TL_messages_composeMessageWithAI) {
+            aiCompose(token, (TLRPC.TL_messages_composeMessageWithAI) req, cb, cbTs);
         } else if (req instanceof org.telegram.tgnet.tl.TL_account.sendChangePhoneCode) {
             changeEmailCode(((org.telegram.tgnet.tl.TL_account.sendChangePhoneCode) req).phone_number, token, cb, cbTs);
         } else if (req instanceof org.telegram.tgnet.tl.TL_account.changePhone) {
@@ -1018,6 +1051,10 @@ public class MetagramShim {
             u.status = new TLRPC.TL_userStatusRecently();
         }
         u.flags = 1 | 2 | 32 | 64;
+        if (j.optBoolean("pr")) {
+            u.premium = true;
+            u.flags |= 268435456;
+        }
         if (u.last_name != null) {
             u.flags |= 4;
         }
@@ -1087,7 +1124,7 @@ public class MetagramShim {
             m.edit_date = editDate;
             m.flags |= 32768;
         }
-        String fwdName = j.optString("fn", "");
+        String fwdName = j.isNull("fn") ? "" : j.optString("fn", "");
         if (fwdName.length() > 0) {
             TLRPC.TL_messageFwdHeader fh = new TLRPC.TL_messageFwdHeader();
             fh.flags = 32 | 4;
@@ -1095,6 +1132,26 @@ public class MetagramShim {
             fh.date = m.date;
             m.fwd_from = fh;
             m.flags |= 4;
+        }
+        String mds = j.isNull("md") ? "" : j.optString("md", "");
+        if (mds.length() > 2) {
+            try {
+                JSONObject md = new JSONObject(mds);
+                if ("photo".equals(md.optString("k"))) {
+                    m.media = mkPhotoMedia(md, m.date);
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        }
+        TLRPC.TL_messageReactions rx = mkReactions(j.optJSONArray("rx"));
+        if (rx != null) {
+            m.reactions = rx;
+            m.flags |= 1048576;
+        }
+        if (j.optInt("pin", 0) == 1) {
+            m.pinned = true;
+            m.flags |= 16777216;
         }
         m.dialog_id = dialog;
         m.unread = incomingUnread && !m.out;
@@ -1126,6 +1183,347 @@ public class MetagramShim {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    // ---------------------------------------------------------------- photos, search, pin, reactions, AI
+
+    /** width/height of a JPEG from its header, or null */
+    private static int[] jpegSize(byte[] b) {
+        if (b.length < 4 || (b[0] & 255) != 0xFF || (b[1] & 255) != 0xD8) {
+            return null;
+        }
+        int i = 2;
+        while (i + 9 < b.length) {
+            if ((b[i] & 255) != 0xFF) {
+                i++;
+                continue;
+            }
+            int m = b[i + 1] & 255;
+            if (m == 0xFF) {
+                i++;
+                continue;
+            }
+            if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) {
+                i += 2;
+                continue;
+            }
+            int len = ((b[i + 2] & 255) << 8) | (b[i + 3] & 255);
+            if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+                int h = ((b[i + 5] & 255) << 8) | (b[i + 6] & 255);
+                int w = ((b[i + 7] & 255) << 8) | (b[i + 8] & 255);
+                return new int[]{w, h};
+            }
+            i += 2 + len;
+        }
+        return null;
+    }
+
+    private static TLRPC.Peer peerFor(long p) {
+        if (p == 0) {
+            return chatPeer();
+        }
+        TLRPC.TL_peerUser pu = new TLRPC.TL_peerUser();
+        pu.user_id = p;
+        return pu;
+    }
+
+    private static TLRPC.MessageMedia mkPhotoMedia(JSONObject md, int date) throws Exception {
+        long fid = Long.parseLong(md.getString("f"));
+        TLRPC.TL_photo ph = new TLRPC.TL_photo();
+        ph.id = fid;
+        ph.access_hash = fid;
+        ph.file_reference = new byte[0];
+        ph.date = date;
+        ph.dc_id = 2;
+        TLRPC.TL_photoSize sz = new TLRPC.TL_photoSize();
+        sz.type = "x";
+        sz.w = Math.max(md.optInt("w", 1280), 1);
+        sz.h = Math.max(md.optInt("h", 960), 1);
+        sz.size = Math.max(md.optInt("s", 1), 1);
+        ph.sizes.add(sz);
+        TLRPC.TL_messageMediaPhoto mp = new TLRPC.TL_messageMediaPhoto();
+        mp.photo = ph;
+        mp.flags = 1;
+        return mp;
+    }
+
+    private static TLRPC.TL_messageReactions mkReactions(JSONArray rx) throws Exception {
+        if (rx == null || rx.length() == 0) {
+            return null;
+        }
+        TLRPC.TL_messageReactions res = new TLRPC.TL_messageReactions();
+        for (int i = 0; i < rx.length(); i++) {
+            JSONObject o = rx.getJSONObject(i);
+            TLRPC.TL_reactionCount rc = new TLRPC.TL_reactionCount();
+            TLRPC.TL_reactionEmoji re = new TLRPC.TL_reactionEmoji();
+            re.emoticon = o.optString("e");
+            rc.reaction = re;
+            rc.count = o.optInt("n", 1);
+            rc.chosen = o.optInt("me", 0) == 1;
+            if (rc.chosen) {
+                rc.chosen_order = i;
+            }
+            res.results.add(rc);
+        }
+        return res;
+    }
+
+    private static void savePart(String token, TLObject req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long fid;
+        int part;
+        NativeByteBuffer nb;
+        if (req instanceof TLRPC.TL_upload_saveFilePart) {
+            fid = ((TLRPC.TL_upload_saveFilePart) req).file_id;
+            part = ((TLRPC.TL_upload_saveFilePart) req).file_part;
+            nb = ((TLRPC.TL_upload_saveFilePart) req).bytes;
+        } else {
+            fid = ((TLRPC.TL_upload_saveBigFilePart) req).file_id;
+            part = ((TLRPC.TL_upload_saveBigFilePart) req).file_part;
+            nb = ((TLRPC.TL_upload_saveBigFilePart) req).bytes;
+        }
+        nb.rewind();
+        byte[] b = new byte[nb.limit()];
+        nb.readBytes(b, false);
+        nb.rewind();
+        if (part == 0) {
+            int[] d = jpegSize(b);
+            if (d != null) {
+                DIMS.put(fid, d);
+            }
+        }
+        JSONObject p = new JSONObject();
+        p.put("fid", String.valueOf(fid));
+        p.put("part", part);
+        p.put("b64", Base64.encodeToString(b, Base64.NO_WRAP));
+        api("file_part", token, p);
+        respond(cb, cbTs, new TLRPC.TL_boolTrue(), null);
+    }
+
+    private static void finishSend(JSONObject r, long randomId, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        JSONObject mj = r.getJSONObject("message");
+        TLRPC.Message m = mkMessage(mj, myId(), false);
+        org.telegram.tgnet.tl.TL_update.TL_updateMessageID uid = new org.telegram.tgnet.tl.TL_update.TL_updateMessageID();
+        uid.id = m.id;
+        uid.random_id = randomId;
+        org.telegram.tgnet.tl.TL_update.TL_updateNewMessage unm = new org.telegram.tgnet.tl.TL_update.TL_updateNewMessage();
+        unm.message = m;
+        unm.pts = m.id;
+        unm.pts_count = Math.max(1, m.id - r.optInt("prev", m.id - 1));
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.updates.add(uid);
+        u.updates.add(unm);
+        u.date = m.date;
+        u.seq = 0;
+        addPeople(u.users, u.chats, r);
+        respond(cb, cbTs, u, null);
+    }
+
+    private static void sendMedia(String token, TLRPC.TL_messages_sendMedia req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long sp = peerOf(req.peer);
+        if (sp < 0 || !(req.media instanceof TLRPC.TL_inputMediaUploadedPhoto) || req.media.file == null) {
+            soon(req);
+            respond(cb, cbTs, null, err(400, SOON_TEXT));
+            return;
+        }
+        long fid = req.media.file.id;
+        int[] d = DIMS.get(fid);
+        JSONObject media = new JSONObject();
+        media.put("fid", String.valueOf(fid));
+        media.put("w", d != null ? d[0] : 1280);
+        media.put("h", d != null ? d[1] : 960);
+        JSONObject p = new JSONObject();
+        p.put("peer", sp);
+        p.put("text", req.message == null ? "" : req.message);
+        p.put("rid", String.valueOf(req.random_id));
+        p.put("media", media);
+        if (req.reply_to instanceof TLRPC.TL_inputReplyToMessage && req.reply_to.reply_to_msg_id > 0) {
+            p.put("reply", req.reply_to.reply_to_msg_id);
+        }
+        JSONObject r = api("send", token, p);
+        DIMS.remove(fid);
+        finishSend(r, req.random_id, cb, cbTs);
+    }
+
+    private static void getFile(String token, TLRPC.TL_upload_getFile req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        if (!(req.location instanceof TLRPC.TL_inputPhotoFileLocation)) {
+            respond(cb, cbTs, null, err(400, "FILE_NOT_SUPPORTED"));
+            return;
+        }
+        JSONObject p = new JSONObject();
+        p.put("f", String.valueOf(req.location.id));
+        p.put("off", req.offset);
+        p.put("lim", req.limit);
+        JSONObject r = api("file_get", token, p);
+        byte[] b = Base64.decode(r.optString("b64", ""), Base64.DEFAULT);
+        TLRPC.TL_upload_file f = new TLRPC.TL_upload_file();
+        f.type = new TLRPC.TL_storage_fileJpeg();
+        f.mtime = (int) (System.currentTimeMillis() / 1000);
+        f.bytes = new NativeByteBuffer(Math.max(b.length, 1));
+        if (b.length > 0) {
+            f.bytes.writeBytes(b);
+        }
+        f.bytes.position(0);
+        respond(cb, cbTs, f, null);
+    }
+
+    private static void searchMessages(String token, TLRPC.TL_messages_search req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        TLRPC.TL_messages_messages res = new TLRPC.TL_messages_messages();
+        boolean pinned = req.filter instanceof TLRPC.TL_inputMessagesFilterPinned;
+        boolean plain = req.filter == null || req.filter instanceof TLRPC.TL_inputMessagesFilterEmpty;
+        String q = req.q == null ? "" : req.q.trim();
+        if ((pinned || (plain && q.length() > 0)) && req.from_id == null) {
+            JSONObject p = new JSONObject();
+            long sp = peerOf(req.peer);
+            if (sp >= 0) {
+                p.put("peer", sp);
+            }
+            p.put("q", q);
+            p.put("limit", req.limit > 0 ? Math.min(req.limit, 100) : 30);
+            if (pinned) {
+                p.put("pinned", 1);
+            }
+            JSONObject r = api("search", token, p);
+            JSONArray ms = r.optJSONArray("messages");
+            long me = myId();
+            if (ms != null) {
+                for (int i = 0; i < ms.length(); i++) {
+                    TLRPC.Message m = mkMessage(ms.getJSONObject(i), me, false);
+                    if (req.offset_id > 0 && m.id >= req.offset_id) {
+                        continue;
+                    }
+                    res.messages.add(m);
+                }
+            }
+            addPeople(res.users, res.chats, r);
+        }
+        res.count = res.messages.size();
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void pinMessage(String token, TLRPC.TL_messages_updatePinnedMessage req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long sp = peerOf(req.peer);
+        if (sp < 0) {
+            soon(req);
+            respond(cb, cbTs, null, err(400, SOON_TEXT));
+            return;
+        }
+        JSONObject p = new JSONObject();
+        p.put("id", req.id);
+        p.put("on", req.unpin ? 0 : 1);
+        api("pin", token, p);
+        org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages up = new org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages();
+        up.peer = peerFor(sp);
+        up.pinned = !req.unpin;
+        up.messages.add(req.id);
+        up.pts = MessagesStorage.getInstance(cur()).getLastPtsValue();
+        up.pts_count = 0;
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.updates.add(up);
+        u.date = (int) (System.currentTimeMillis() / 1000);
+        u.seq = 0;
+        respond(cb, cbTs, u, null);
+    }
+
+    private static void sendReaction(String token, TLRPC.TL_messages_sendReaction req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        long sp = peerOf(req.peer);
+        String emoji = "";
+        for (TLRPC.Reaction re : req.reaction) {
+            if (re instanceof TLRPC.TL_reactionEmoji) {
+                emoji = ((TLRPC.TL_reactionEmoji) re).emoticon;
+                break;
+            }
+        }
+        if (sp < 0) {
+            soon(req);
+            respond(cb, cbTs, null, err(400, SOON_TEXT));
+            return;
+        }
+        JSONObject p = new JSONObject();
+        p.put("id", req.msg_id);
+        p.put("emoji", emoji);
+        JSONObject r = api("react", token, p);
+        TLRPC.Message m = mkMessage(r.getJSONObject("message"), myId(), false);
+        org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions ur = new org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions();
+        ur.peer = peerFor(sp);
+        ur.msg_id = req.msg_id;
+        ur.reactions = m.reactions != null ? m.reactions : new TLRPC.TL_messageReactions();
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.updates.add(ur);
+        u.date = (int) (System.currentTimeMillis() / 1000);
+        u.seq = 0;
+        respond(cb, cbTs, u, null);
+    }
+
+    /** asks our own server's AI helper; mode = translate | summarize | rewrite */
+    private static String aiCall(String token, String mode, String text, String lang, String style) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("mode", mode);
+        p.put("text", text);
+        if (lang != null) {
+            p.put("lang", lang);
+        }
+        if (style != null) {
+            p.put("style", style);
+        }
+        p.put("op", "ai");
+        p.put("token", token);
+        return MetagramApi.call(p, 45000).optString("text", "");
+    }
+
+    private static TLRPC.TL_textWithEntities twe(String t) {
+        TLRPC.TL_textWithEntities x = new TLRPC.TL_textWithEntities();
+        x.text = t;
+        return x;
+    }
+
+    private static String messageText(String token, int id) throws Exception {
+        JSONObject p = new JSONObject();
+        JSONArray ids = new JSONArray();
+        ids.put(id);
+        p.put("ids", ids);
+        JSONArray ms = api("get", token, p).optJSONArray("messages");
+        if (ms == null || ms.length() == 0) {
+            return "";
+        }
+        return ms.getJSONObject(0).optString("text", "");
+    }
+
+    private static void aiTranslate(String token, TLRPC.TL_messages_translateText req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        TLRPC.TL_messages_translateResult res = new TLRPC.TL_messages_translateResult();
+        String lang = req.to_lang == null || req.to_lang.length() == 0 ? "fa" : req.to_lang;
+        if (!req.text.isEmpty()) {
+            for (TLRPC.TL_textWithEntities t : req.text) {
+                res.result.add(twe(aiCall(token, "translate", t.text, lang, null)));
+            }
+        } else {
+            for (Integer id : req.id) {
+                String t = messageText(token, id);
+                res.result.add(twe(t.length() == 0 ? "" : aiCall(token, "translate", t, lang, null)));
+            }
+        }
+        respond(cb, cbTs, res, null);
+    }
+
+    private static void aiSummarize(String token, TLRPC.TL_messages_summarizeText req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        String t = messageText(token, req.id);
+        if (t.length() == 0) {
+            respond(cb, cbTs, null, err(400, "MESSAGE_ID_INVALID"));
+            return;
+        }
+        respond(cb, cbTs, twe(aiCall(token, "summarize", t, null, null)), null);
+    }
+
+    private static void aiCompose(String token, TLRPC.TL_messages_composeMessageWithAI req, RequestDelegate cb, RequestDelegateTimestamp cbTs) throws Exception {
+        String t = req.text == null ? "" : req.text.text;
+        String out;
+        if (req.translate_to_lang != null && req.translate_to_lang.length() > 0) {
+            out = aiCall(token, "translate", t, req.translate_to_lang, null);
+        } else {
+            out = aiCall(token, "rewrite", t, null, req.proofread || req.tone == null ? "fix" : "friendly");
+        }
+        TLRPC.TL_composedMessageWithAI res = new TLRPC.TL_composedMessageWithAI();
+        res.result_text = twe(out);
+        respond(cb, cbTs, res, null);
+    }
 
     private static JSONObject api(String op, String token, JSONObject extra) throws Exception {
         JSONObject b = extra != null ? extra : new JSONObject();
@@ -1269,6 +1667,24 @@ public class MetagramShim {
                     ue.pts = pts;
                     ue.pts_count = 0;
                     u.updates.add(ue);
+                    any = true;
+                } else if ("react".equals(e.optString("k"))) {
+                    TLRPC.TL_message rm = (TLRPC.TL_message) mkMessage(e.getJSONObject("m"), me, false);
+                    org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions ur = new org.telegram.tgnet.tl.TL_update.TL_updateMessageReactions();
+                    ur.peer = rm.peer_id;
+                    ur.msg_id = rm.id;
+                    ur.reactions = rm.reactions != null ? rm.reactions : new TLRPC.TL_messageReactions();
+                    u.updates.add(ur);
+                    any = true;
+                } else if ("pin".equals(e.optString("k")) && e.optJSONObject("m") != null) {
+                    TLRPC.Message pm = mkMessage(e.getJSONObject("m"), me, false);
+                    org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages up = new org.telegram.tgnet.tl.TL_update.TL_updatePinnedMessages();
+                    up.peer = pm.peer_id;
+                    up.pinned = e.optInt("on", 1) == 1;
+                    up.messages.add(pm.id);
+                    up.pts = pts;
+                    up.pts_count = 0;
+                    u.updates.add(up);
                     any = true;
                 } else {
                     if (del == null) {

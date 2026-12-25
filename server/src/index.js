@@ -1,7 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 
-const GROUP_ID = 1;
+const GROUP_ID = 7000001; // must never equal a user id (Telegram treats chatId == userId as "owner")
 const SYSTEM_ID = 1000; // "Metagram" service user that posts the welcome message
+const ADMIN_BOT_ID = 1001; // «مدیریت» bot, only visible to admins (ADMIN_EMAILS)
+const STARM_BOT_ID = 1002; // «استارم» wallet bot
+const MAX_FILE = 1900000; // one SQLite row must stay under 2 MB
+const REACTIONS = ["👍", "❤️", "🔥", "😂", "😮", "😢", "👎", "🎉"];
 const json = (o, s = 200) =>
   new Response(JSON.stringify(o), { status: s, headers: { "content-type": "application/json; charset=utf-8" } });
 
@@ -15,6 +19,12 @@ export default {
   },
 };
 
+const label0 = (r) => (r.name || r.first || r.username);
+function toB64(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  return btoa(s);
+}
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const rnd = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
 
@@ -60,8 +70,8 @@ async function sendMail(env, to, code) {
 
 const USERNAME_RE = /^[A-Za-z][A-Za-z0-9_]{4,31}$/;
 const RESERVED = new Set(["metagram", "admin", "support", "telegram", "root", "system"]);
-const COLS = "id, username, name, first, last, bio, email, email_find AS find, email_see AS see, seen, seen_vis AS sv, online_vis AS ov";
-const MSGCOLS = "id, user_id AS u, COALESCE(peer,0) AS p, text, date, reply AS r, edit_date AS e, fwd_name AS fn, fwd_uid AS fu";
+const COLS = "id, username, name, first, last, bio, email, email_find AS find, email_see AS see, seen, seen_vis AS sv, online_vis AS ov, premium AS pr, starm";
+const MSGCOLS = "id, user_id AS u, COALESCE(peer,0) AS p, text, date, reply AS r, edit_date AS e, fwd_name AS fn, fwd_uid AS fu, media AS md, pinned AS pin";
 const VIS = "deleted = 0 AND (COALESCE(peer,0) = 0 OR user_id = ? OR peer = ?) AND id NOT IN (SELECT mid FROM hidden WHERE user_id = ?)";
 const ONLINE_SECS = 45;
 const now = () => Math.floor(Date.now() / 1000);
@@ -97,6 +107,16 @@ export class Hub extends DurableObject {
     for (const col of ["reply INTEGER", "edit_date INTEGER", "deleted INTEGER DEFAULT 0", "fwd_name TEXT", "fwd_uid INTEGER"]) {
       try { this.sql.exec("ALTER TABLE messages ADD COLUMN " + col); } catch (e) { /* column already there */ }
     }
+    for (const col of ["premium INTEGER DEFAULT 0", "starm INTEGER DEFAULT 0"]) {
+      try { this.sql.exec("ALTER TABLE users ADD COLUMN " + col); } catch (e) { /* column already there */ }
+    }
+    for (const col of ["media TEXT", "pinned INTEGER DEFAULT 0"]) {
+      try { this.sql.exec("ALTER TABLE messages ADD COLUMN " + col); } catch (e) { /* column already there */ }
+    }
+    this.sql.exec("CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, owner INTEGER, mime TEXT, size INTEGER, w INTEGER, h INTEGER, date INTEGER, data BLOB)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS fileparts(fid TEXT NOT NULL, part INTEGER NOT NULL, owner INTEGER, date INTEGER, b64 TEXT NOT NULL, PRIMARY KEY(fid, part))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS reactions(mid INTEGER NOT NULL, user_id INTEGER NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY(mid, user_id))");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS airate(user_id INTEGER NOT NULL, t INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS hidden(user_id INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(user_id, mid))");
     this.sql.exec("CREATE TABLE IF NOT EXISTS evlog(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, mid INTEGER NOT NULL, date INTEGER)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)");
@@ -132,9 +152,19 @@ export class Hub extends DurableObject {
     const t = now();
     if (r.id === viewer || r.sv !== 0) { o.online = !!(r.seen && t - r.seen < ONLINE_SECS); o.seen = r.seen || 0; }
     else { o.online = false; o.seen = 0; o.hidden = true; }
-    if (r.id === viewer) { o.email = r.email || ""; o.find = r.find; o.see = r.see; o.ov = r.ov; o.sv = r.sv; }
+    o.pr = this.isPremium(r);
+    if (r.id === viewer) { o.email = r.email || ""; o.find = r.find; o.see = r.see; o.ov = r.ov; o.sv = r.sv; o.starm = r.starm || 0; o.admin = this.isAdminRow(r); }
     else if (r.email && (r.see === 1 || (r.see === 2 && this.knows(r.id, viewer)))) o.email = r.email;
     return o;
+  }
+  emailList(v) {
+    return String(v || "").toLowerCase().split(/[\s,;]+/).filter(Boolean);
+  }
+  isAdminRow(r) { return !!(r && r.email && this.emailList(this.env.ADMIN_EMAILS).includes(String(r.email).toLowerCase())); }
+  isPremium(r) { return !!(r && (r.pr === 1 || (r.email && this.emailList(this.env.PREMIUM_EMAILS).includes(String(r.email).toLowerCase())))); }
+  isAdmin(uid) {
+    const r = this.sql.exec("SELECT email FROM users WHERE id = ?", uid).toArray()[0];
+    return this.isAdminRow(r);
   }
   userRow(id, viewer) {
     const r = this.sql.exec("SELECT " + COLS + " FROM users WHERE id = ?", id).toArray()[0];
@@ -142,7 +172,9 @@ export class Hub extends DurableObject {
   }
   allUsers(viewer) {
     const rows = this.sql.exec("SELECT " + COLS + " FROM users ORDER BY id").toArray().map((r) => this.userOut(r, viewer));
-    rows.push({ id: SYSTEM_ID, username: "metagram", first: "متاگرام", last: "", name: "متاگرام", bio: "" });
+    rows.push({ id: SYSTEM_ID, username: "metagram", first: "متاگرام", last: "", name: "متاگرام", bio: "", pr: false });
+    rows.push({ id: STARM_BOT_ID, username: "starm_bot", first: "استارم", last: "", name: "استارم", bio: "کیف پول استارم", pr: false });
+    if (this.isAdmin(viewer)) rows.push({ id: ADMIN_BOT_ID, username: "metagram_admin", first: "مدیریت", last: "", name: "مدیریت", bio: "ربات مدیریت", pr: false });
     return rows;
   }
   usersOut(rows, viewer) {
@@ -202,13 +234,13 @@ export class Hub extends DurableObject {
   }
   dialogs(uid) {
     const out = [];
-    const g = this.convo(uid, 0, 2147483647, 1)[0];
+    const g = this.dec(this.convo(uid, 0, 2147483647, 1), uid)[0];
     if (g) out.push({ p: 0, m: g, read_in: this.lastRead(uid, 0), read_out: 0, unread: this.unread(uid, 0) });
     const others = this.sql.exec(
       "SELECT CASE WHEN user_id = ? THEN peer ELSE user_id END AS o, MAX(id) AS mid FROM messages WHERE peer <> 0 AND deleted = 0 AND (user_id = ? OR peer = ?) AND id NOT IN (SELECT mid FROM hidden WHERE user_id = ?) GROUP BY o ORDER BY mid DESC",
       uid, uid, uid, uid).toArray();
     for (const o of others) {
-      const m = this.sql.exec("SELECT " + MSGCOLS + " FROM messages WHERE id = ?", o.mid).toArray()[0];
+      const m = this.dec(this.sql.exec("SELECT " + MSGCOLS + " FROM messages WHERE id = ?", o.mid).toArray()[0], uid);
       out.push({ p: o.o, m, read_in: this.lastRead(uid, o.o), read_out: o.o === uid ? 0 : this.lastRead(o.o, uid), unread: this.unread(uid, o.o) });
     }
     return out;
@@ -269,7 +301,7 @@ export class Hub extends DurableObject {
         const peer = peerOf(b.peer);
         const before = Number(b.before) > 0 ? Number(b.before) : 2147483647;
         const limit = Math.min(Math.max(Number(b.limit) || 30, 1), 100);
-        const rows = this.convo(uid, peer, before, limit);
+        const rows = this.dec(this.convo(uid, peer, before, limit), uid);
         return json({ ...base, me, messages: rows, last: this.lastId(uid), users: this.allUsers(uid) });
       }
       if (op === "dialogs") {
@@ -277,21 +309,31 @@ export class Hub extends DurableObject {
       }
       if (op === "send") {
         const text = String(b.text || "").slice(0, 4000);
-        if (!text.trim()) return json({ ok: false, error: "EMPTY" }, 400);
         const peer = peerOf(b.peer);
-        if (peer && !this.sql.exec("SELECT 1 FROM users WHERE id = ?", peer).toArray().length)
+        let media = null;
+        if (b.media && b.media.fid) {
+          const asm = this.assemble(String(b.media.fid), uid, b.media);
+          if (asm.error) return json({ ok: false, error: asm.error }, 400);
+          media = JSON.stringify(asm.media);
+        }
+        if (!text.trim() && !media) return json({ ok: false, error: "EMPTY" }, 400);
+        const isBot = peer === ADMIN_BOT_ID || peer === STARM_BOT_ID;
+        if (peer === ADMIN_BOT_ID && !this.isAdmin(uid)) return json({ ok: false, error: "PEER_INVALID" }, 400);
+        if (peer && !isBot && !this.sql.exec("SELECT 1 FROM users WHERE id = ?", peer).toArray().length)
           return json({ ok: false, error: "PEER_INVALID" }, 400);
         const rid = b.rid ? String(b.rid) : null;
         if (rid) {
           const dup = this.sql.exec("SELECT " + MSGCOLS + " FROM messages WHERE user_id = ? AND rid = ?", uid, rid).toArray()[0];
-          if (dup) return json({ ...base, me, users: this.allUsers(uid), message: dup });
+          if (dup) return json({ ...base, me, users: this.allUsers(uid), message: this.dec(dup, uid) });
         }
         let reply = Number(b.reply) > 0 ? Number(b.reply) : null;
         if (reply && !this.sql.exec("SELECT 1 FROM messages WHERE id = ? AND " + VIS, reply, uid, uid, uid).toArray().length) reply = null;
         const r = this.sql.exec(
-          "INSERT INTO messages(user_id, text, date, rid, peer, reply) VALUES(?,?,?,?,?,?) RETURNING id", uid, text, now(), rid, peer, reply).toArray()[0];
+          "INSERT INTO messages(user_id, text, date, rid, peer, reply, media) VALUES(?,?,?,?,?,?,?) RETURNING id", uid, text, now(), rid, peer, reply, media).toArray()[0];
+        const out = { ...base, me, users: this.allUsers(uid), prev: this.prevId(uid, r.id), message: this.msgOut(r.id, uid) };
+        if (isBot) { try { await this.botReply(peer, uid, text); } catch (e) { /* the bot must never break sending */ } }
         this.wake();
-        return json({ ...base, me, users: this.allUsers(uid), prev: this.prevId(uid, r.id), message: this.msgOut(r.id) });
+        return json(out);
       }
       if (op === "edit") {
         const text = String(b.text || "").slice(0, 4000);
@@ -302,7 +344,7 @@ export class Hub extends DurableObject {
         this.sql.exec("UPDATE messages SET text = ?, edit_date = ? WHERE id = ?", text, now(), id);
         this.sql.exec("INSERT INTO evlog(kind, mid, date) VALUES('edit', ?, ?)", id, now());
         this.wake();
-        return json({ ...base, me, users: this.allUsers(uid), message: this.msgOut(id) });
+        return json({ ...base, me, users: this.allUsers(uid), message: this.msgOut(id, uid) });
       }
       if (op === "delete") {
         const ids = (Array.isArray(b.ids) ? b.ids : []).map(Number).filter((n) => n > 0).slice(0, 100);
@@ -341,7 +383,7 @@ export class Hub extends DurableObject {
           }
           const r = this.sql.exec(
             "INSERT INTO messages(user_id, text, date, rid, peer, fwd_name, fwd_uid) VALUES(?,?,?,?,?,?,?) RETURNING id", uid, src.text, now(), rid, to, fn, fu).toArray()[0];
-          out.push({ ...this.msgOut(r.id), rid });
+          out.push({ ...this.msgOut(r.id, uid), rid });
         }
         this.wake();
         return json({ ...base, me, users: this.allUsers(uid), messages: out, prev: out.length ? this.prevId(uid, out[0].id) : 0 });
@@ -351,7 +393,7 @@ export class Hub extends DurableObject {
         const rows = [];
         for (const id of ids) {
           const m = this.sql.exec("SELECT " + MSGCOLS + " FROM messages WHERE id = ? AND " + VIS, id, uid, uid, uid).toArray()[0];
-          if (m) rows.push(m);
+          if (m) rows.push(this.dec(m, uid));
         }
         return json({ ...base, me, messages: rows, users: this.allUsers(uid) });
       }
@@ -383,17 +425,93 @@ export class Hub extends DurableObject {
             this.waiters.add(check);
           });
         }
-        const rows = this.visible(uid, since, 100);
+        const rows = this.dec(this.visible(uid, since, 100), uid);
         const evs = [];
         if (ev != null) {
           for (const e of this.relEvlog(uid, ev, 100)) {
-            if (e.kind === "edit") { const m = this.msgOut(e.mid); if (m && !m.deleted) evs.push({ id: e.id, k: "edit", m }); }
+            if (e.kind === "edit" || e.kind === "react") { const m = this.msgOut(e.mid, uid); if (m && !m.deleted) evs.push({ id: e.id, k: e.kind === "react" ? "react" : "edit", m }); }
+            else if (e.kind === "pin" || e.kind === "unpin") { const m = this.msgOut(e.mid, uid); if (m && !m.deleted) evs.push({ id: e.id, k: "pin", mid: e.mid, on: e.kind === "pin" ? 1 : 0, m }); }
             else evs.push({ id: e.id, k: "del", mid: e.mid });
           }
         }
         const ephOut = this.relEph(uid, eph).map((e) => ({ id: e.id, k: e.k, u: e.u, p: e.p, max: e.max || 0 }));
         return json({ ...base, me, messages: rows, last: this.lastId(uid), users: (rows.length || evs.length) ? this.allUsers(uid) : [],
           evs, evmax: this.maxEv(), eph: ephOut, ephmax: this.ephId, online: this.onlineList(uid), now: now() });
+      }
+      // ---- files (photos): the client uploads parts, then sends a message that references them
+      if (op === "file_part") {
+        const fid = String(b.fid || "").slice(0, 40);
+        const part = Number(b.part);
+        const b64 = String(b.b64 || "");
+        if (!fid || !(part >= 0) || !b64 || b64.length > 800000) return json({ ok: false, error: "FILE_PART_INVALID" }, 400);
+        const used = this.sql.exec("SELECT COALESCE(SUM(LENGTH(b64)),0) AS n FROM fileparts WHERE fid = ?", fid).toArray()[0].n;
+        if (used + b64.length > MAX_FILE * 1.4) return json({ ok: false, error: "FILE_TOO_BIG" }, 400);
+        this.sql.exec("INSERT OR REPLACE INTO fileparts(fid, part, owner, date, b64) VALUES(?,?,?,?,?)", fid, part, uid, now(), b64);
+        this.sql.exec("DELETE FROM fileparts WHERE date < ?", now() - 3600);
+        return json({ ok: true });
+      }
+      if (op === "file_get") {
+        const f = this.sql.exec("SELECT size, data FROM files WHERE id = ?", String(b.f || "")).toArray()[0];
+        if (!f) return json({ ok: false, error: "FILE_NOT_FOUND" }, 404);
+        const off = Math.max(Number(b.off) || 0, 0);
+        const lim = Math.min(Math.max(Number(b.lim) || 524288, 1), 1048576);
+        const u8 = new Uint8Array(f.data).subarray(off, off + lim);
+        return json({ ok: true, size: f.size, b64: toB64(u8) });
+      }
+      // ---- search, pin, reactions
+      if (op === "search") {
+        const q = String(b.q || "").trim().slice(0, 100);
+        const limit = Math.min(Math.max(Number(b.limit) || 30, 1), 100);
+        const pinned = b.pinned === 1 || b.pinned === true;
+        if (q.length < 1 && !pinned) return json({ ...base, me, messages: [], users: [] });
+        const args = [uid, uid, uid];
+        let where = VIS;
+        if (pinned) where += " AND pinned = 1";
+        else { where += " AND text LIKE ? ESCAPE '\\'"; args.push("%" + q.replace(/[\\%_]/g, (c) => "\\" + c) + "%"); }
+        if (b.peer != null) {
+          const peer = peerOf(b.peer);
+          if (peer === 0) where += " AND COALESCE(peer,0) = 0";
+          else { where += " AND ((user_id = ? AND peer = ?) OR (user_id = ? AND peer = ?))"; args.push(uid, peer, peer, uid); }
+        }
+        args.push(limit);
+        const rows = this.sql.exec("SELECT " + MSGCOLS + " FROM messages WHERE " + where + " ORDER BY id DESC LIMIT ?", ...args).toArray();
+        return json({ ...base, me, messages: this.dec(rows, uid), users: this.allUsers(uid) });
+      }
+      if (op === "pin") {
+        const id = Number(b.id) || 0;
+        const on = b.on === 0 || b.on === false ? 0 : 1;
+        const m = this.sql.exec("SELECT COALESCE(peer,0) AS p FROM messages WHERE id = ? AND " + VIS, id, uid, uid, uid).toArray()[0];
+        if (!m) return json({ ok: false, error: "MESSAGE_ID_INVALID" }, 400);
+        if (m.p === 0 && !this.isAdmin(uid)) return json({ ok: false, error: "CHAT_ADMIN_REQUIRED" }, 400);
+        this.sql.exec("UPDATE messages SET pinned = ? WHERE id = ?", on, id);
+        this.sql.exec("INSERT INTO evlog(kind, mid, date) VALUES(?, ?, ?)", on ? "pin" : "unpin", id, now());
+        this.wake();
+        return json({ ok: true });
+      }
+      if (op === "react") {
+        const id = Number(b.id) || 0;
+        const emoji = String(b.emoji || "");
+        const m = this.sql.exec("SELECT 1 FROM messages WHERE id = ? AND " + VIS, id, uid, uid, uid).toArray()[0];
+        if (!m) return json({ ok: false, error: "MESSAGE_ID_INVALID" }, 400);
+        if (emoji && !REACTIONS.includes(emoji)) return json({ ok: false, error: "REACTION_INVALID" }, 400);
+        if (emoji) this.sql.exec("INSERT OR REPLACE INTO reactions(mid, user_id, emoji) VALUES(?,?,?)", id, uid, emoji);
+        else this.sql.exec("DELETE FROM reactions WHERE mid = ? AND user_id = ?", id, uid);
+        this.sql.exec("INSERT INTO evlog(kind, mid, date) VALUES('react', ?, ?)", id, now());
+        this.wake();
+        return json({ ok: true, message: this.msgOut(id, uid) });
+      }
+      // ---- AI helpers (free provider, no key); rate limited per user
+      if (op === "ai") return await this.opAi(uid, b);
+      // ---- delete my own account (needs a code sent to my e-mail)
+      if (op === "account_delete_send") {
+        if (!me.email) return json({ ok: false, error: "NO_EMAIL" }, 400);
+        return await this.opCodeSend({ email: me.email, change: true });
+      }
+      if (op === "account_delete") {
+        const bad = await this.checkCode(String(me.email || ""), String(b.code || "").trim());
+        if (bad) return bad;
+        this.wipeUser(uid);
+        return json({ ok: true });
       }
       // ---- people
       if (op === "online") {
@@ -423,7 +541,10 @@ export class Hub extends DurableObject {
       }
       if (op === "user") {
         const id = Number(b.id) || 0;
-        const u = id === SYSTEM_ID ? { id: SYSTEM_ID, username: "metagram", first: "متاگرام", last: "", name: "متاگرام", bio: "" } : this.userRow(id, uid);
+        const bots = { [SYSTEM_ID]: ["metagram", "متاگرام", ""], [STARM_BOT_ID]: ["starm_bot", "استارم", "کیف پول استارم"] };
+        if (this.isAdmin(uid)) bots[ADMIN_BOT_ID] = ["metagram_admin", "مدیریت", "ربات مدیریت"];
+        const bd = bots[id];
+        const u = bd ? { id, username: bd[0], first: bd[1], last: "", name: bd[1], bio: bd[2], pr: false } : this.userRow(id, uid);
         if (!u) return json({ ok: false, error: "USER_ID_INVALID" }, 404);
         return json({ ok: true, user: u });
       }
@@ -498,12 +619,164 @@ export class Hub extends DurableObject {
     }
   }
 
-  msgOut(id) {
+  /** adds the reaction summary (rx) for one viewer to message rows, in place */
+  dec(rows, uid) {
+    const list = Array.isArray(rows) ? rows : [rows];
+    for (const m of list) {
+      if (!m) continue;
+      const rs = this.sql.exec("SELECT emoji, user_id FROM reactions WHERE mid = ?", m.id).toArray();
+      const agg = {};
+      for (const r of rs) {
+        const a = agg[r.emoji] || (agg[r.emoji] = { e: r.emoji, n: 0, me: 0 });
+        a.n++;
+        if (r.user_id === uid) a.me = 1;
+      }
+      m.rx = Object.values(agg);
+      if (m.pin == null) m.pin = 0;
+    }
+    return rows;
+  }
+  msgOut(id, uid) {
     const m = this.sql.exec("SELECT " + MSGCOLS + ", deleted FROM messages WHERE id = ?", id).toArray()[0];
-    return m || null;
+    return m ? this.dec(m, uid || 0) : null;
   }
   prevId(uid, id) {
     return this.sql.exec("SELECT COALESCE(MAX(id),0) AS m FROM messages WHERE id < ? AND (COALESCE(peer,0) = 0 OR user_id = ? OR peer = ?)", id, uid, uid).toArray()[0].m;
+  }
+
+  /** joins uploaded parts into one stored file; returns {media} or {error} */
+  assemble(fid, uid, info) {
+    const ex = this.sql.exec("SELECT id, size, w, h FROM files WHERE id = ? AND owner = ?", fid, uid).toArray()[0];
+    if (ex) return { media: { k: "photo", f: ex.id, w: ex.w, h: ex.h, s: ex.size } };
+    const parts = this.sql.exec("SELECT part, b64 FROM fileparts WHERE fid = ? AND owner = ? ORDER BY part", fid, uid).toArray();
+    if (!parts.length) return { error: "FILE_NOT_FOUND" };
+    for (let i = 0; i < parts.length; i++) if (parts[i].part !== i) return { error: "FILE_PART_MISSING" };
+    const chunks = parts.map((p) => Uint8Array.from(atob(p.b64), (c) => c.charCodeAt(0)));
+    const size = chunks.reduce((n, c) => n + c.length, 0);
+    if (size > MAX_FILE) return { error: "FILE_TOO_BIG" };
+    const all = new Uint8Array(size);
+    let o = 0;
+    for (const c of chunks) { all.set(c, o); o += c.length; }
+    const w = Math.min(Math.max(Number(info.w) || 0, 0), 10000), h = Math.min(Math.max(Number(info.h) || 0, 0), 10000);
+    this.sql.exec("INSERT INTO files(id, owner, mime, size, w, h, date, data) VALUES(?,?,?,?,?,?,?,?)", fid, uid, "image/jpeg", size, w, h, now(), all.buffer);
+    this.sql.exec("DELETE FROM fileparts WHERE fid = ?", fid);
+    return { media: { k: "photo", f: fid, w, h, s: size } };
+  }
+
+  /** removes a user and everything they own; their messages disappear for everybody */
+  wipeUser(id) {
+    const u = this.sql.exec("SELECT email FROM users WHERE id = ?", id).toArray()[0];
+    for (const m of this.sql.exec("SELECT id FROM messages WHERE user_id = ? AND deleted = 0", id).toArray()) {
+      this.sql.exec("UPDATE messages SET deleted = 1 WHERE id = ?", m.id);
+      this.sql.exec("INSERT INTO evlog(kind, mid, date) VALUES('del', ?, ?)", m.id, now());
+    }
+    this.sql.exec("DELETE FROM sessions WHERE user_id = ?", id);
+    this.sql.exec("DELETE FROM reads WHERE user_id = ?", id);
+    this.sql.exec("DELETE FROM hidden WHERE user_id = ?", id);
+    this.sql.exec("DELETE FROM reactions WHERE user_id = ?", id);
+    if (u && u.email) this.sql.exec("DELETE FROM codes WHERE email = ?", u.email);
+    this.sql.exec("DELETE FROM users WHERE id = ?", id);
+    this.wake();
+  }
+
+  async opAi(uid, b) {
+    const text = String(b.text || "").trim().slice(0, 4000);
+    if (!text) return json({ ok: false, error: "EMPTY" }, 400);
+    const t = now();
+    this.sql.exec("DELETE FROM airate WHERE t < ?", t - 60);
+    if (this.sql.exec("SELECT COUNT(*) AS c FROM airate WHERE user_id = ?", uid).toArray()[0].c >= 8) return json({ ok: false, error: "AI_RATE" }, 429);
+    this.sql.exec("INSERT INTO airate(user_id, t) VALUES(?,?)", uid, t);
+    const mode = String(b.mode || "translate");
+    const lang = String(b.lang || "fa").replace(/[^A-Za-z\- ]/g, "").slice(0, 20) || "fa";
+    let system;
+    if (mode === "summarize") system = "Summarize the user's text in the same language as the text, in at most three short sentences. Output only the summary.";
+    else if (mode === "rewrite") {
+      const style = { formal: "in a formal, polite tone", friendly: "in a friendly, casual tone", short: "shorter and clearer", fix: "with spelling and grammar fixed" }[String(b.style || "fix")] || "with spelling and grammar fixed";
+      system = "Rewrite the user's text " + style + ", keeping the same language and meaning. Output only the rewritten text.";
+    } else system = "Translate the user's text to the language with code '" + lang + "'. Output only the translation, nothing else.";
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 25000);
+    try {
+      const r = await fetch("https://api.apiaifree.com/v1/chat/completions", {
+        method: "POST", signal: ctl.signal, headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "free-ai", messages: [{ role: "system", content: system }, { role: "user", content: text }], max_tokens: 1200, temperature: 0.3 }),
+      });
+      if (r.status === 429) return json({ ok: false, error: "AI_BUSY" }, 429);
+      if (!r.ok) return json({ ok: false, error: "AI_UNAVAILABLE" }, 502);
+      const j = await r.json();
+      const out = String(j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || "").trim();
+      if (!out) return json({ ok: false, error: "AI_UNAVAILABLE" }, 502);
+      return json({ ok: true, text: out.slice(0, 4000) });
+    } catch (e) {
+      return json({ ok: false, error: "AI_UNAVAILABLE" }, 502);
+    } finally { clearTimeout(to); }
+  }
+
+  say(bot, to, text) {
+    this.sql.exec("INSERT INTO messages(user_id, text, date, peer) VALUES(?,?,?,?)", bot, text, now(), to);
+  }
+  findTarget(q) {
+    q = String(q || "").trim().replace(/^@/, "");
+    if (!q) return null;
+    if (/^\d+$/.test(q)) return this.sql.exec("SELECT id, username, name, first, last, premium, starm, email FROM users WHERE id = ?", Number(q)).toArray()[0] || null;
+    return this.sql.exec("SELECT id, username, name, first, last, premium, starm, email FROM users WHERE username = ?", q).toArray()[0] || null;
+  }
+  label(r) { return (r.name || r.first || r.username) + (String(r.username).startsWith("~") ? "" : " (@" + r.username + ")"); }
+
+  async botReply(bot, uid, raw) {
+    const text = String(raw || "").trim();
+    const w = text.split(/\s+/);
+    const cmd = (w[0] || "").replace(/^\//, "").toLowerCase();
+    if (bot === STARM_BOT_ID) {
+      const me = this.sql.exec("SELECT starm FROM users WHERE id = ?", uid).toArray()[0];
+      if (["موجودی", "balance", "start", "شروع"].includes(cmd)) return this.say(bot, uid, "موجودی شما: " + (me.starm || 0) + " استارم ⭐\n\nارسال استارم به دیگران:\nارسال @نام‌کاربری تعداد");
+      if (["ارسال", "send"].includes(cmd)) {
+        const t = this.findTarget(w[1]);
+        const n = Math.floor(Number(w[2]));
+        if (!t || t.id === uid) return this.say(bot, uid, "کاربر پیدا نشد. مثال: ارسال @ali_1234 5");
+        if (!(n > 0) || n > 1000000) return this.say(bot, uid, "تعداد باید عددی مثبت باشد.");
+        if ((me.starm || 0) < n) return this.say(bot, uid, "موجودی کافی نیست. موجودی شما: " + (me.starm || 0));
+        this.sql.exec("UPDATE users SET starm = starm - ? WHERE id = ?", n, uid);
+        this.sql.exec("UPDATE users SET starm = starm + ? WHERE id = ?", n, t.id);
+        const sender = this.sql.exec("SELECT name, first, username FROM users WHERE id = ?", uid).toArray()[0];
+        this.say(bot, t.id, label0(sender) + " برای شما " + n + " استارم ⭐ فرستاد.");
+        return this.say(bot, uid, n + " استارم برای " + this.label(t) + " فرستاده شد.");
+      }
+      return this.say(bot, uid, "دستورها:\nموجودی\nارسال @نام‌کاربری تعداد");
+    }
+    if (bot === ADMIN_BOT_ID) {
+      if (["راهنما", "help", "start", "شروع"].includes(cmd) || !cmd) {
+        return this.say(bot, uid, "دستورهای مدیریت:\nکاربران\nپرمیوم @کاربر\nحذف‌پرمیوم @کاربر\nاستارم @کاربر عدد (عدد منفی کم می‌کند)\nحذف‌کاربر @کاربر\nاعلان متن پیام (در گروه عمومی)");
+      }
+      if (["کاربران", "users"].includes(cmd)) {
+        const rows = this.sql.exec("SELECT id, username, name, first, premium, starm, email FROM users ORDER BY id").toArray();
+        return this.say(bot, uid, "کاربران (" + rows.length + "):\n" + rows.map((r) => r.id + " | " + this.label(r) + " | " + (r.email || "") + (this.isPremium({ pr: r.premium, email: r.email }) ? " | پرمیوم" : "") + " | " + (r.starm || 0) + "⭐").join("\n"));
+      }
+      if (["اعلان", "announce"].includes(cmd)) {
+        const body = text.slice(w[0].length).trim();
+        if (!body) return this.say(bot, uid, "متن اعلان را بعد از دستور بنویسید.");
+        this.sql.exec("INSERT INTO messages(user_id, text, date, peer) VALUES(?,?,?,0)", SYSTEM_ID, body.slice(0, 4000), now());
+        return this.say(bot, uid, "اعلان در گروه عمومی فرستاده شد.");
+      }
+      const t = this.findTarget(w[1]);
+      if (!t) return this.say(bot, uid, "کاربر پیدا نشد. آیدی را با @ یا شماره بنویسید.");
+      if (["پرمیوم", "premium"].includes(cmd)) { this.sql.exec("UPDATE users SET premium = 1 WHERE id = ?", t.id); return this.say(bot, uid, "پرمیوم برای " + this.label(t) + " فعال شد."); }
+      if (["حذف‌پرمیوم", "حذف_پرمیوم", "unpremium"].includes(cmd)) { this.sql.exec("UPDATE users SET premium = 0 WHERE id = ?", t.id); return this.say(bot, uid, "پرمیوم " + this.label(t) + " برداشته شد."); }
+      if (["استارم", "starm"].includes(cmd)) {
+        const n = Math.trunc(Number(w[2]));
+        if (!Number.isFinite(n) || n === 0 || Math.abs(n) > 1000000) return this.say(bot, uid, "مثال: استارم @ali_1234 50");
+        this.sql.exec("UPDATE users SET starm = MAX(0, COALESCE(starm,0) + ?) WHERE id = ?", n, t.id);
+        const now2 = this.sql.exec("SELECT starm FROM users WHERE id = ?", t.id).toArray()[0].starm;
+        if (n > 0) this.say(STARM_BOT_ID, t.id, "مدیر " + n + " استارم ⭐ برای شما ثبت کرد. موجودی: " + now2);
+        return this.say(bot, uid, "موجودی " + this.label(t) + ": " + now2 + " استارم");
+      }
+      if (["حذف‌کاربر", "حذف_کاربر", "deleteuser"].includes(cmd)) {
+        if (t.id === uid) return this.say(bot, uid, "حساب خودتان را از تنظیمات حذف کنید.");
+        this.wipeUser(t.id);
+        return this.say(bot, uid, "کاربر " + this.label(t) + " حذف شد.");
+      }
+      return this.say(bot, uid, "دستور را نشناختم. «راهنما» را بفرستید.");
+    }
   }
 
   checkUsername(name, uid) {
